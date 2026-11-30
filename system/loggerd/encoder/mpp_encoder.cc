@@ -42,12 +42,10 @@ static bool test_fault_selected(const char *publish_name, const char *mode) {
 MppEncoder::MppEncoder(const EncoderInfo &encoder_info, int in_width, int in_height)
     : VideoEncoder(encoder_info, in_width, in_height) {
 
-    if (in_width != out_width || in_height != out_height) {
-      is_downscale = true;
-    }
+    use_rga_copy = encoder_info.use_rga_copy || in_width != out_width || in_height != out_height;
 
-    alw = is_downscale ? MPP_ALIGN(out_width, 16) : MPP_ALIGN(in_width, 16);
-    alh = is_downscale ? MPP_ALIGN(out_height, 16) : MPP_ALIGN(in_height, 16);
+    alw = use_rga_copy ? MPP_ALIGN(out_width, 16) : MPP_ALIGN(in_width, 16);
+    alh = use_rga_copy ? MPP_ALIGN(out_height, 16) : MPP_ALIGN(in_height, 16);
     frame_buf_size = alw * alh * 3 / 2;
 }
 
@@ -233,7 +231,7 @@ void MppEncoder::encoder_open(const char* path) {
     mpp_frame_set_ver_stride(frame, alh);
     mpp_frame_set_fmt(frame, MPP_FMT_YUV420SP);
 
-    if (is_downscale && !init_frame_buffer_pool(path)) {
+    if (use_rga_copy && !init_frame_buffer_pool(path)) {
       encoder_close();
       return;
     }
@@ -250,7 +248,9 @@ void MppEncoder::encoder_open(const char* path) {
     is_open = true;
     segment_num++;
     counter = 0;
-    LOGD("mpp encoder input: %s", is_downscale ? "RGA resize" : "DMA-BUF import");
+    const char *input_mode = encoder_info.use_rga_copy ? "RGA copy" :
+                             (use_rga_copy ? "RGA resize" : "DMA-BUF import");
+    LOGD("mpp encoder input: %s", input_mode);
 }
 
 void MppEncoder::encoder_close() {
@@ -474,7 +474,7 @@ int MppEncoder::encode_frame(VisionBuf* buf, VisionIpcBufExtra *extra) {
 #endif
 
     MppBuffer input_buffer = nullptr;
-    if (is_downscale) {
+    if (use_rga_copy) {
       input_buffer = acquire_frame_buffer();
       if (input_buffer == nullptr) {
         LOGE("no preallocated mpp frame buffer available");

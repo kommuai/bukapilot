@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <thread>
 
 #include "system/loggerd/loggerd.h"
 #include "system/loggerd/encoder/jpeg_encoder.h"
@@ -338,8 +339,8 @@ struct EncoderdState {
   // Sync logic for startup
   std::atomic<int> encoders_ready = 0;
   std::atomic<uint32_t> start_frame_id = 0;
-  bool camera_ready[VISION_STREAM_WIDE_ROAD + 1] = {};
-  bool camera_synced[VISION_STREAM_WIDE_ROAD + 1] = {};
+  bool camera_ready[VISION_STREAM_MAX] = {};
+  bool camera_synced[VISION_STREAM_MAX] = {};
   // Global segment target to force all camera threads to converge together.
   std::atomic<int> forced_segment_target{-1};
   std::atomic<bool> forced_segment_drop_pending{true};
@@ -414,7 +415,7 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
     if (deterministic_mode && getenv("ENCODERD_DET_STREAM_RT") != nullptr &&
         atoi(getenv("ENCODERD_DET_STREAM_RT")) != 0) {
       // Prioritize road/wide critical streams over thumbnails/background work.
-      int stream_prio = (cam_info.stream_type == VISION_STREAM_DRIVER) ? 56 : 58;
+      int stream_prio = critical_stream ? 58 : 56;
       int prio_ret = util::set_realtime_priority(stream_prio);
       if (prio_ret != 0) {
         LOGW("failed to set RT priority %d for stream %s", stream_prio, cam_info.thread_name);
@@ -422,7 +423,9 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
     }
 #endif
   }
-  const bool authority_reader = (cam_info.stream_type == VISION_STREAM_ROAD) || (s->max_waiting == 1);
+  const bool authority_reader = (cam_info.stream_type == VISION_STREAM_ROAD) ||
+                                (std::strcmp(cam_info.vision_ipc_server, "camerad") != 0) ||
+                                (s->max_waiting == 1);
 
   std::vector<std::unique_ptr<Encoder>> encoders;
   std::vector<int> encode_failure_counts;
@@ -431,7 +434,7 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
   std::vector<EncoderOutputRecovery> output_recovery;
   const VisionStreamType input_stream_type = encoder_input_stream(cam_info);
   const bool frame_lease_enabled = input_stream_type != cam_info.stream_type;
-  VisionIpcClient vipc_client = VisionIpcClient("camerad", input_stream_type, false);
+  VisionIpcClient vipc_client = VisionIpcClient(cam_info.vision_ipc_server, input_stream_type, false);
   bool vipc_preconnected = false;
   VisionIpcFrameLeaseClient frame_lease_client;
 #if defined(RK3588)
@@ -783,7 +786,8 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
 
       // KA2 follows loggerd's rotation handshake; frame-threshold synchronization
       // skips real input frames at startup and after each segment rollover.
-      if (!deterministic_mode && !sync_encoders(s, cam_info.stream_type, extra.frame_id)) {
+      if (!deterministic_mode && cam_info.sync_cameras &&
+          !sync_encoders(s, cam_info.stream_type, extra.frame_id)) {
         continue;
       }
       if (do_exit) break;
@@ -1113,7 +1117,7 @@ void encoderd_thread(const LogCameraInfo (&cameras)[N]) {
 
   std::set<VisionStreamType> streams;
   while (!do_exit) {
-    streams = VisionIpcClient::getAvailableStreams("camerad", false);
+    streams = VisionIpcClient::getAvailableStreams(cameras[0].vision_ipc_server, false);
     if (!streams.empty()) {
       break;
     }
@@ -1172,7 +1176,9 @@ int main(int argc, char* argv[]) {
       LOGE("Argument '%s' is not supported", arg1.c_str());
     }
   } else {
+    std::thread side_encoder_thread([] { encoderd_thread(side_cameras_logged); });
     encoderd_thread(cameras_logged);
+    side_encoder_thread.join();
   }
   return 0;
 }

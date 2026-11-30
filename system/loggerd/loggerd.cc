@@ -333,6 +333,8 @@ void commit_deterministic_runtime_rotation(LoggerdState *s,
   const int destination_segment = old_segment + 1;
   std::vector<std::string> missing_streams;
   for (const auto &name : configured_streams) {
+    auto info_it = encoder_infos.find(name);
+    if (info_it != encoder_infos.end() && !info_it->second.rotation_barrier) continue;
     auto it = remote_by_name.find(name);
     if (it == remote_by_name.end() || it->second == nullptr || !it->second->marked_ready_to_rotate) {
       missing_streams.push_back(name);
@@ -566,7 +568,7 @@ int handle_encoder_msg(LoggerdState *s, Message *msg, std::string &name, struct 
     }
   } else if (offset_segment_num > s->logger.segment()) {
     // encoderd packet has a newer segment, this means encoderd has rolled over
-    if ((!deterministic_mode || s->rotation_started) && !re.marked_ready_to_rotate) {
+    if (encoder_info.rotation_barrier && (!deterministic_mode || s->rotation_started) && !re.marked_ready_to_rotate) {
       re.marked_ready_to_rotate = true;
       ++s->ready_to_rotate;
       LOGD("rotate %d -> %d ready %d/%d for %s",
@@ -668,16 +670,20 @@ void loggerd_thread() {
 
   std::map<std::string, EncoderInfo> encoder_infos_dict;
   std::vector<RemoteEncoder*> encoders_with_audio;
-  for (const auto &cam : cameras_logged) {
-    for (const auto &encoder_info : cam.encoder_infos) {
-      encoder_infos_dict[encoder_info.publish_name] = encoder_info;
-      if (std::find(configured_encoder_streams.begin(), configured_encoder_streams.end(), encoder_info.publish_name) ==
-          configured_encoder_streams.end()) {
-        configured_encoder_streams.emplace_back(encoder_info.publish_name);
-        s.max_waiting++;
+  auto register_encoders = [&](const auto &cameras) {
+    for (const auto &cam : cameras) {
+      for (const auto &encoder_info : cam.encoder_infos) {
+        encoder_infos_dict[encoder_info.publish_name] = encoder_info;
+        if (std::find(configured_encoder_streams.begin(), configured_encoder_streams.end(), encoder_info.publish_name) ==
+            configured_encoder_streams.end()) {
+          configured_encoder_streams.emplace_back(encoder_info.publish_name);
+          if (encoder_info.rotation_barrier) s.max_waiting++;
+        }
       }
     }
-  }
+  };
+  register_encoders(cameras_logged);
+  register_encoders(side_cameras_logged);
 
   for (auto &[sock, service] : service_state) {
     if (service.encoder) remote_by_name[service.name] = &remote_encoders[sock];

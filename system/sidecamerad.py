@@ -26,9 +26,13 @@ FRAME_STALL_TIMEOUT_S = 2
 INITIAL_RETRY_S = 1
 MAX_RETRY_S = 30
 MPP_DECODER = os.path.join(BASEDIR, "build", "system", "sidecamerad", "sidecamerad_decoder")
+V4L2_BY_PATH_DIR = "/dev/v4l/by-path"
+V4L2_SYSFS_DIR = "/sys/class/video4linux"
+AUTO_DISCOVERY_USB_IDS = {("534d", "2109")}  # MACROSILICON USB Video AHD capture adapter
 
 DEVICE_RE = re.compile(r"/dev/video[0-9]+\Z")
 BY_PATH_RE = re.compile(r"/dev/v4l/by-path/[A-Za-z0-9:_.+-]+-video-index0\Z")
+USB_IMAGE_PATH_RE = re.compile(r".*-usb(?:v[0-9]+)?-[A-Za-z0-9:_.+-]+-video-index0\Z")
 AVAILABILITY_PARAM = "SideCameraAvailability"
 
 CAMERAS = (
@@ -56,6 +60,87 @@ def validate_device(device: str) -> None:
   device_stat = os.stat(resolved)
   if not stat.S_ISCHR(device_stat.st_mode):
     raise OSError(f"{resolved} is not a character device")
+
+
+def usb_device_id(device: str) -> tuple[str, str] | None:
+  """Return the USB vendor/product IDs for a V4L2 node, if it has USB ancestry."""
+  video_node = os.path.basename(os.path.realpath(device))
+  current = os.path.realpath(os.path.join(V4L2_SYSFS_DIR, video_node, "device"))
+  while current != os.path.dirname(current):
+    try:
+      with open(os.path.join(current, "idVendor"), encoding="ascii") as vendor_file:
+        vendor_id = vendor_file.read().strip().lower()
+      with open(os.path.join(current, "idProduct"), encoding="ascii") as product_file:
+        product_id = product_file.read().strip().lower()
+      if vendor_id and product_id:
+        return vendor_id, product_id
+    except OSError:
+      pass
+    current = os.path.dirname(current)
+  return None
+
+
+def discover_usb_camera_paths() -> list[str]:
+  """Find supported USB image nodes in stable port order, deduplicated by node."""
+  try:
+    names = sorted(os.listdir(V4L2_BY_PATH_DIR))
+  except OSError:
+    return []
+
+  by_node: dict[str, str] = {}
+  for name in names:
+    if not USB_IMAGE_PATH_RE.fullmatch(name):
+      continue
+    device = os.path.join(V4L2_BY_PATH_DIR, name)
+    try:
+      validate_device(device)
+    except (OSError, ValueError):
+      continue
+    if usb_device_id(device) not in AUTO_DISCOVERY_USB_IDS:
+      continue
+
+    resolved = os.path.realpath(device)
+    previous = by_node.get(resolved)
+    if previous is None or device < previous:
+      by_node[resolved] = device
+
+  return sorted(by_node.values())
+
+
+def configured_cameras() -> list[tuple[str, str, VisionStreamType]]:
+  """Honor explicit paths, then fill remaining positions from detected USB cameras."""
+  configured: dict[str, tuple[str, VisionStreamType]] = {}
+  unconfigured = []
+  used_nodes = set()
+
+  for service, env_var, stream in CAMERAS:
+    device = os.getenv(env_var)
+    if not device:
+      unconfigured.append((service, env_var, stream))
+    elif not valid_device_path(device):
+      cloudlog.error(f"sidecamerad {service}: ignoring invalid {env_var} path")
+      unconfigured.append((service, env_var, stream))
+    else:
+      configured[service] = (device, stream)
+      used_nodes.add(os.path.realpath(device))
+
+  detected = [device for device in discover_usb_camera_paths()
+              if os.path.realpath(device) not in used_nodes]
+
+  for service, _, stream in unconfigured:
+    if not detected:
+      cloudlog.warning(f"sidecamerad {service}: no compatible USB camera detected; unavailable")
+      continue
+    device = detected.pop(0)
+    configured[service] = (device, stream)
+    used_nodes.add(os.path.realpath(device))
+    cloudlog.info(f"sidecamerad {service}: auto-assigned {device}")
+
+  if detected:
+    cloudlog.warning(f"sidecamerad: ignoring {len(detected)} extra compatible USB camera(s); only four positions are supported")
+
+  return [(service, configured[service][0], stream) for service, _, stream in CAMERAS
+          if service in configured]
 
 
 class Availability:
@@ -243,19 +328,10 @@ def main() -> None:
   signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
 
   availability = Availability(Params())
-  configured = []
-  for service, env_var, stream in CAMERAS:
-    device = os.getenv(env_var)
-    if not device:
-      cloudlog.warning(f"sidecamerad {service}: no device configured ({env_var}); unavailable")
-      continue
-    if not valid_device_path(device):
-      cloudlog.error(f"sidecamerad {service}: ignoring invalid {env_var} path")
-      continue
-    configured.append((service, device, stream))
+  configured = configured_cameras()
 
   if not configured:
-    cloudlog.warning("sidecamerad: no valid camera paths configured; waiting for shutdown")
+    cloudlog.warning("sidecamerad: no compatible USB cameras configured or detected; waiting for shutdown")
     try:
       while not stop_event.wait(60):
         pass

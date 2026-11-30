@@ -13,7 +13,7 @@ import pytest
 
 import cereal.messaging as messaging
 from cereal import log
-from msgq.visionipc import VisionStreamType
+from msgq.visionipc import VisionIpcServer, VisionStreamType
 from openpilot.common.params import Params
 from openpilot.system.hardware import KA2
 from openpilot.system.loggerd.tests.test_dmabuf_fixture import (
@@ -34,6 +34,9 @@ FPS = 20
 WIDTH = 1920
 HEIGHT = 1200
 FRAME_BYTES = WIDTH * HEIGHT * 3 // 2
+SIDE_WIDTH = 1280
+SIDE_HEIGHT = 720
+SIDE_FRAME_BYTES = SIDE_WIDTH * SIDE_HEIGHT * 3 // 2
 FRAME_DURATION_NS = 1_000_000_000 // FPS
 EXPECTED_FILES = {"rlog.zst", "qlog.zst", "qcamera.ts", "fcamera.hevc", "dcamera.hevc", "ecamera.hevc"}
 INDEX_SERVICES = {
@@ -46,6 +49,12 @@ CAMERAS = (
   (VisionStreamType.VISION_STREAM_ROAD, "roadCameraState"),
   (VisionStreamType.VISION_STREAM_DRIVER, "driverCameraState"),
   (VisionStreamType.VISION_STREAM_WIDE_ROAD, "wideRoadCameraState"),
+)
+SIDE_CAMERAS = (
+  (VisionStreamType.VISION_STREAM_SIDE_FRONT_LEFT, "frontLeftCameraState", "sideFrontLeftEncodeIdx", "flcam.hevc"),
+  (VisionStreamType.VISION_STREAM_SIDE_FRONT_RIGHT, "frontRightCameraState", "sideFrontRightEncodeIdx", "frcam.hevc"),
+  (VisionStreamType.VISION_STREAM_SIDE_BACK_LEFT, "backLeftCameraState", "sideBackLeftEncodeIdx", "blcam.hevc"),
+  (VisionStreamType.VISION_STREAM_SIDE_BACK_RIGHT, "backRightCameraState", "sideBackRightEncodeIdx", "brcam.hevc"),
 )
 
 
@@ -223,18 +232,26 @@ def _decode_video_and_check_pixels(path: Path, codec: str, width: int, height: i
 
 
 def _validate_segments(log_root: Path, params: Params, reports: dict[int, dict], last_frame_id: int,
-                       scenario: str, encoderd_log: str) -> None:
+                       scenario: str, encoderd_log: str,
+                       published_side_frame_ids: dict[str, list[int]] | None = None) -> None:
   segment_dirs = sorted(log_root.glob("*--*"), key=lambda path: int(path.name.rsplit("--", 1)[1]))
   segments = [int(path.name.rsplit("--", 1)[1]) for path in segment_dirs]
   assert segments == [0, 1, 2], f"expected two runtime rotations, found {segments}"
 
+  side_index_services = {
+    idx_service: (filename, int(stream_type), SIDE_WIDTH, SIDE_HEIGHT)
+    for stream_type, _, idx_service, filename in SIDE_CAMERAS
+  }
+  index_services = INDEX_SERVICES | (side_index_services if scenario == "side" else {})
+  camera_state_ids: dict[str, list[int]] = defaultdict(list)
   frame_ids_by_segment: dict[int, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
   for segment_num, segment_dir in enumerate(segment_dirs):
     expected_start = log.Sentinel.SentinelType.startOfRoute if segment_num == 0 else log.Sentinel.SentinelType.startOfSegment
     expected_end = log.Sentinel.SentinelType.endOfRoute if segment_num == 2 else log.Sentinel.SentinelType.endOfSegment
     files = {path.name for path in segment_dir.iterdir() if path.is_file()}
-    if scenario in ("valid", "legacy", "legacy_non_rk"):
-      assert files == EXPECTED_FILES, f"segment {segment_num} file set changed: {files ^ EXPECTED_FILES}"
+    if scenario in ("valid", "legacy", "legacy_non_rk", "side"):
+      expected_files = EXPECTED_FILES | ({filename for _, _, _, filename in SIDE_CAMERAS} if scenario == "side" else set())
+      assert files == expected_files, f"segment {segment_num} file set changed: {files ^ expected_files}"
     elif scenario == "shm":
       expected_shm_files = {"rlog.zst", "qlog.zst", "qcamera.ts"}
       assert files == expected_shm_files, (
@@ -249,6 +266,11 @@ def _validate_segments(log_root: Path, params: Params, reports: dict[int, dict],
 
     rlog = list(LogReader(str(segment_dir / "rlog.zst")))
     assert rlog[0].which() == "initData"
+    if scenario == "side":
+      for message in rlog:
+        service = message.which()
+        if service in {state_name for _, state_name, _, _ in SIDE_CAMERAS}:
+          camera_state_ids[service].append(getattr(message, service).frameId)
     if scenario == "legacy_non_rk":
       assert rlog[0].initData.deviceType == log.InitData.DeviceType.pc, (
         "legacy lifecycle must report the HardwarePC software branch while the actual host remains KA2"
@@ -263,7 +285,7 @@ def _validate_segments(log_root: Path, params: Params, reports: dict[int, dict],
     assert qlog[-1].sentinel.type == expected_end
     for message in qlog:
       service = message.which()
-      if service not in INDEX_SERVICES:
+      if service not in index_services:
         continue
       index = getattr(message, service)
       assert index.segmentNum == segment_num, f"cross-segment EncodeIdx in {segment_dir}: {service}={index.segmentNum}"
@@ -281,8 +303,8 @@ def _validate_segments(log_root: Path, params: Params, reports: dict[int, dict],
     )
     assert decoded_audio.returncode == 0 and len(decoded_audio.stdout) > 0, f"qRoad audio decode failed: {decoded_audio.stderr!r}"
 
-    if scenario in ("valid", "legacy", "legacy_non_rk"):
-      for service, (filename, stream_value, width, height) in INDEX_SERVICES.items():
+    if scenario in ("valid", "legacy", "legacy_non_rk", "side"):
+      for service, (filename, stream_value, width, height) in index_services.items():
         frame_ids = frame_ids_by_segment[segment_num][service]
         assert frame_ids, f"{service} emitted no packets in segment {segment_num}"
         assert len(frame_ids) == len(set(frame_ids)), f"duplicate {service} frame ids in segment {segment_num}"
@@ -299,6 +321,22 @@ def _validate_segments(log_root: Path, params: Params, reports: dict[int, dict],
         f"full-resolution SHM rejection fabricated an encoded index: {frame_ids_by_segment[segment_num]}"
       )
       _decode_video_and_check_pixels(segment_dir / "qcamera.ts", "h264", 526, 330, qroad_ids, 0)
+
+  if scenario == "side":
+    assert published_side_frame_ids is not None
+    for _, state_name, index_service, _ in SIDE_CAMERAS:
+      published_ids = published_side_frame_ids[state_name]
+      logged_camera_ids = camera_state_ids[state_name]
+      logged_encode_ids = [frame_id for segment in segments
+                           for frame_id in frame_ids_by_segment[segment][index_service]]
+      assert logged_camera_ids == published_ids, (
+        f"{state_name} logged frame IDs differ from published side frames: "
+        f"logged={logged_camera_ids}, published={published_ids}"
+      )
+      assert logged_encode_ids == published_ids, (
+        f"{index_service} frame IDs differ from published side frames: "
+        f"encoded={logged_encode_ids}, published={published_ids}"
+      )
 
   qroad_counters = []
   for line in encoderd_log.splitlines():
@@ -400,16 +438,20 @@ def _run_lifecycle(tmp_path: Path, monkeypatch, binaries: dict[str, Path], scena
     pytest.skip("full MPP lifecycle requires KA2")
 
   _assert_camera_stack_idle()
-  fault_mode = None if scenario in ("valid", "legacy", "legacy_non_rk", "shm") else scenario
+  fault_mode = None if scenario in ("valid", "legacy", "legacy_non_rk", "shm", "side") else scenario
   env, prefix, params, msgq_dir = _make_params_and_environment(
     tmp_path, monkeypatch, fault_mode, legacy_mode=(scenario in ("legacy", "legacy_non_rk")))
   repo_root = Path(__file__).resolve().parents[3]
   fixture_binary = binaries["publisher"]
   assert fixture_binary.is_file()
   vipc_socket = Path(f"/tmp/{prefix}_visionipc_camerad")
+  side_vipc_socket = Path(f"/tmp/{prefix}_visionipc_sidecamerad")
   assert not vipc_socket.exists(), f"isolated VisionIPC socket already exists: {vipc_socket}"
+  if scenario == "side":
+    assert not side_vipc_socket.exists(), f"isolated sidecamera VisionIPC socket already exists: {side_vipc_socket}"
 
   publisher = None
+  side_server = None
   loggerd = None
   encoderd = None
   pm = None
@@ -420,9 +462,16 @@ def _run_lifecycle(tmp_path: Path, monkeypatch, binaries: dict[str, Path], scena
   encoderd_log_path = Path(env["LOG_ROOT"]).parent / "encoderd.stdout.log"
   reports: dict[int, dict] = {}
   observed_segment_times: dict[int, float] = {}
+  published_side_frame_ids: dict[str, list[int]] = defaultdict(list)
   last_frame_id = 0
   try:
     _assert_camera_stack_idle()
+    if scenario == "side":
+      side_server = VisionIpcServer("sidecamerad")
+      for stream_type, _, _, _ in SIDE_CAMERAS:
+        side_server.create_buffers(stream_type, 4, SIDE_WIDTH, SIDE_HEIGHT)
+      side_server.start_listener()
+
     publisher_mode = "--serve-shm" if scenario == "shm" else "--serve"
     publisher = subprocess.Popen([str(fixture_binary), publisher_mode], cwd=repo_root, env=env,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -434,7 +483,10 @@ def _run_lifecycle(tmp_path: Path, monkeypatch, binaries: dict[str, Path], scena
       f"uv_offset=2304000 buffers=4 backing={backing}",
       10,
     )
-    pm = messaging.PubMaster([state for _, state in CAMERAS] + ["rawAudioData"])
+    camera_states = [state for _, state in CAMERAS]
+    if scenario == "side":
+      camera_states.extend(state for _, state, _, _ in SIDE_CAMERAS)
+    pm = messaging.PubMaster(camera_states + ["rawAudioData"])
 
     loggerd_output = loggerd_log_path.open("w")
     encoderd_output = encoderd_log_path.open("w")
@@ -443,11 +495,15 @@ def _run_lifecycle(tmp_path: Path, monkeypatch, binaries: dict[str, Path], scena
     encoderd = subprocess.Popen([str(binaries["encoderd"])], cwd=repo_root, env=env,
                                 stdout=encoderd_output, stderr=subprocess.STDOUT, text=True)
 
-    for _, state_name in CAMERAS:
+    for state_name in camera_states:
       assert pm.wait_for_readers_to_update(state_name, timeout=10), f"loggerd/encoderd did not subscribe to {state_name}"
     assert pm.wait_for_readers_to_update("rawAudioData", timeout=10), "loggerd did not subscribe to rawAudioData"
     assert _read_param(params, "LoggerdSegment", timeout=10) == "0"
     observed_segment_times[0] = time.monotonic()
+
+    # Give encoderd's side-camera subscriber time to connect before counting test frames as published.
+    if scenario == "side":
+      time.sleep(1)
 
     frame = time.monotonic()
     audio_samples = (b"\xe8\x03\x18\xfc" * 400)
@@ -465,6 +521,17 @@ def _run_lifecycle(tmp_path: Path, monkeypatch, binaries: dict[str, Path], scena
         camera_state = messaging.new_message(state_name)
         getattr(camera_state, state_name).frameId = last_frame_id
         pm.send(state_name, camera_state)
+      if scenario == "side" and last_frame_id % 5 == 0:
+        assert side_server is not None
+        for stream_type, state_name, _, _ in SIDE_CAMERAS:
+          stream_id = int(stream_type)
+          y_value = 16 + ((last_frame_id * 13 + stream_id * 29) % 200)
+          side_server.send(stream_type, bytes([y_value]) * SIDE_FRAME_BYTES, last_frame_id,
+                           timestamp, timestamp + FRAME_DURATION_NS // 2, True)
+          camera_state = messaging.new_message(state_name)
+          getattr(camera_state, state_name).frameId = last_frame_id
+          pm.send(state_name, camera_state)
+          published_side_frame_ids[state_name].append(last_frame_id)
       audio = messaging.new_message("rawAudioData")
       audio.rawAudioData.data = audio_samples
       audio.rawAudioData.sampleRate = 16000
@@ -525,6 +592,10 @@ def _run_lifecycle(tmp_path: Path, monkeypatch, binaries: dict[str, Path], scena
         publisher.stdout.close()
       if publisher.stdin is not None and not publisher.stdin.closed:
         publisher.stdin.close()
+    if side_server is not None:
+      del side_server
+      side_server = None
+      gc.collect()
     for handle in (loggerd_output, encoderd_output):
       if handle is not None:
         handle.close()
@@ -546,9 +617,12 @@ def _run_lifecycle(tmp_path: Path, monkeypatch, binaries: dict[str, Path], scena
     ] if log_root.exists() else []
     print("isolated segment files at cleanup:", json.dumps(segment_files, sort_keys=True))
     assert not vipc_socket.exists(), f"test publisher left VisionIPC socket {vipc_socket}"
+    if scenario == "side":
+      assert not side_vipc_socket.exists(), f"test sidecamera server left VisionIPC socket {side_vipc_socket}"
     shutil.rmtree(msgq_dir, ignore_errors=True)
 
-  _validate_segments(Path(env["LOG_ROOT"]), params, reports, last_frame_id, scenario, encoderd_log)
+  _validate_segments(Path(env["LOG_ROOT"]), params, reports, last_frame_id, scenario, encoderd_log,
+                     dict(published_side_frame_ids) if scenario == "side" else None)
 
 
 def _run_lifecycle_and_cleanup(tmp_path: Path, monkeypatch, binaries: dict[str, Path], scenario: str) -> None:
@@ -600,3 +674,42 @@ def test_non_rk3588_hardware_pc_legacy_lifecycle_on_ka2_host(tmp_path, monkeypat
   legacy_binaries = _build_legacy_pc_binaries(repo_root)
   binaries = {**legacy_binaries, "publisher": publisher}
   _run_lifecycle_and_cleanup(tmp_path / "legacy_non_rk", monkeypatch, binaries, "legacy_non_rk")
+
+
+@pytest.mark.xdist_group("loggerd_tests")
+def test_ka2_sidecamera_logging_end_to_end(tmp_path, monkeypatch):
+  if not KA2:
+    pytest.skip("full MPP sidecamera lifecycle requires KA2")
+  binaries = _build_test_binaries(Path(__file__).resolve().parents[3])
+  _run_lifecycle_and_cleanup(tmp_path / "side", monkeypatch, binaries, "side")
+
+
+def test_full_segment_upload_selects_sidecamera_files(tmp_path, monkeypatch):
+  from openpilot.system.loggerd import uploader
+
+  logdir = "2026-11-25--12-00-00"
+  segment_dir = tmp_path / logdir
+  segment_dir.mkdir()
+  expected_side = {filename for _, _, _, filename in SIDE_CAMERAS}
+  for filename in expected_side | {"qlog.zst", "qcamera.ts", "fcamera.hevc", "ecamera.hevc"}:
+    (segment_dir / filename).touch()
+
+  class IsolatedParams:
+    def get(self, _):
+      return None
+
+  monkeypatch.setattr(uploader, "Params", IsolatedParams)
+  monkeypatch.setattr(uploader, "getxattr", lambda *_: None)
+  instance = uploader.Uploader("0000000000000000", str(tmp_path))
+  selected = []
+  instance.upload_full_segment_file = lambda _, name, __, ___, ____: selected.append(name) or True
+  monkeypatch.setattr(uploader, "get_pending_full_upload_segments", lambda: [logdir])
+  monkeypatch.setattr(uploader, "post_full_upload_done", lambda _: True)
+
+  expected_priority_order = [
+    "qlog.zst", "qcamera.ts", "fcamera.hevc", "ecamera.hevc",
+    "flcam.hevc", "frcam.hevc", "blcam.hevc", "brcam.hevc",
+  ]
+  assert [name for name, _, _ in instance.list_upload_files(metered=False)] == expected_priority_order
+  assert instance.step(uploader.NetworkType.wifi, False)
+  assert expected_side <= set(selected)

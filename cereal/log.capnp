@@ -2615,6 +2615,10 @@ struct Event {
     frontRightCameraState @151 :FrameData;
     backLeftCameraState @152 :FrameData;
     backRightCameraState @153 :FrameData;
+    sideFrontLeftEncodeIdx @154 :EncodeIndex;
+    sideFrontRightEncodeIdx @155 :EncodeIndex;
+    sideBackLeftEncodeIdx @156 :EncodeIndex;
+    sideBackRightEncodeIdx @157 :EncodeIndex;
 
     # *********** debug ***********
     testJoystick @52 :Joystick;
@@ -2623,6 +2627,10 @@ struct Event {
     wideRoadEncodeData @88 :EncodeData;
     qRoadEncodeData @89 :EncodeData;
     alertDebug @133 :DebugAlert;
+    sideFrontLeftEncodeData @158 :EncodeData;
+    sideFrontRightEncodeData @159 :EncodeData;
+    sideBackLeftEncodeData @160 :EncodeData;
+    sideBackRightEncodeData @161 :EncodeData;
 
     livestreamRoadEncodeData @120 :EncodeData;
     livestreamWideRoadEncodeData @121 :EncodeData;

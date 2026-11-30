@@ -61,7 +61,7 @@ private:
   int segment_num = -1;
   int counter = 0;
   bool is_open = false;
-  bool is_downscale = false;
+  bool use_rga_copy = false;
 
   int alw, alh;
 

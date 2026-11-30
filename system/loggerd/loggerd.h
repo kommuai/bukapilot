@@ -58,6 +58,8 @@ public:
   const char *thumbnail_name = NULL;
   const char *filename = NULL;
   bool record = true;
+  bool rotation_barrier = true;
+  bool use_rga_copy = false;
   bool include_audio = false;
   int frame_width = -1;
   int frame_height = -1;
@@ -72,6 +74,8 @@ public:
 class LogCameraInfo {
 public:
   const char *thread_name;
+  const char *vision_ipc_server = "camerad";
+  bool sync_cameras = true;
   int fps = MAIN_FPS;
   VisionStreamType stream_type;
   VisionStreamType encoder_stream_type;
@@ -99,6 +103,42 @@ const EncoderInfo main_driver_encoder_info = {
   .record = Params().getBool("RecordFront"),
   .get_settings = [](int in_width){return EncoderSettings::MainEncoderSettings(in_width);},
   INIT_ENCODE_FUNCTIONS(DriverEncode),
+};
+
+const EncoderInfo side_front_left_encoder_info = {
+  .publish_name = "sideFrontLeftEncodeData",
+  .filename = "flcam.hevc",
+  .rotation_barrier = false,
+  .use_rga_copy = true,
+  .get_settings = [](int in_width){return EncoderSettings::MainEncoderSettings(in_width);},
+  INIT_ENCODE_FUNCTIONS(SideFrontLeftEncode),
+};
+
+const EncoderInfo side_front_right_encoder_info = {
+  .publish_name = "sideFrontRightEncodeData",
+  .filename = "frcam.hevc",
+  .rotation_barrier = false,
+  .use_rga_copy = true,
+  .get_settings = [](int in_width){return EncoderSettings::MainEncoderSettings(in_width);},
+  INIT_ENCODE_FUNCTIONS(SideFrontRightEncode),
+};
+
+const EncoderInfo side_back_left_encoder_info = {
+  .publish_name = "sideBackLeftEncodeData",
+  .filename = "blcam.hevc",
+  .rotation_barrier = false,
+  .use_rga_copy = true,
+  .get_settings = [](int in_width){return EncoderSettings::MainEncoderSettings(in_width);},
+  INIT_ENCODE_FUNCTIONS(SideBackLeftEncode),
+};
+
+const EncoderInfo side_back_right_encoder_info = {
+  .publish_name = "sideBackRightEncodeData",
+  .filename = "brcam.hevc",
+  .rotation_barrier = false,
+  .use_rga_copy = true,
+  .get_settings = [](int in_width){return EncoderSettings::MainEncoderSettings(in_width);},
+  INIT_ENCODE_FUNCTIONS(SideBackRightEncode),
 };
 
 const EncoderInfo stream_road_encoder_info = {
@@ -169,6 +209,42 @@ const LogCameraInfo driver_camera_info{
   .encoder_infos = {main_driver_encoder_info}
 };
 
+const LogCameraInfo side_front_left_camera_info{
+  .thread_name = "side_front_left_cam_encoder",
+  .vision_ipc_server = "sidecamerad",
+  .sync_cameras = false,
+  .stream_type = VISION_STREAM_SIDE_FRONT_LEFT,
+  .encoder_stream_type = VISION_STREAM_SIDE_FRONT_LEFT,
+  .encoder_infos = {side_front_left_encoder_info}
+};
+
+const LogCameraInfo side_front_right_camera_info{
+  .thread_name = "side_front_right_cam_encoder",
+  .vision_ipc_server = "sidecamerad",
+  .sync_cameras = false,
+  .stream_type = VISION_STREAM_SIDE_FRONT_RIGHT,
+  .encoder_stream_type = VISION_STREAM_SIDE_FRONT_RIGHT,
+  .encoder_infos = {side_front_right_encoder_info}
+};
+
+const LogCameraInfo side_back_left_camera_info{
+  .thread_name = "side_back_left_cam_encoder",
+  .vision_ipc_server = "sidecamerad",
+  .sync_cameras = false,
+  .stream_type = VISION_STREAM_SIDE_BACK_LEFT,
+  .encoder_stream_type = VISION_STREAM_SIDE_BACK_LEFT,
+  .encoder_infos = {side_back_left_encoder_info}
+};
+
+const LogCameraInfo side_back_right_camera_info{
+  .thread_name = "side_back_right_cam_encoder",
+  .vision_ipc_server = "sidecamerad",
+  .sync_cameras = false,
+  .stream_type = VISION_STREAM_SIDE_BACK_RIGHT,
+  .encoder_stream_type = VISION_STREAM_SIDE_BACK_RIGHT,
+  .encoder_infos = {side_back_right_encoder_info}
+};
+
 const LogCameraInfo stream_road_camera_info{
   .thread_name = "road_cam_encoder",
   .stream_type = VISION_STREAM_ROAD,
@@ -206,4 +282,8 @@ const LogCameraInfo stream_driver_camera_info{
 };
 
 const LogCameraInfo cameras_logged[] = {road_camera_info, wide_road_camera_info, driver_camera_info};
+const LogCameraInfo side_cameras_logged[] = {
+  side_front_left_camera_info, side_front_right_camera_info,
+  side_back_left_camera_info, side_back_right_camera_info,
+};
 const LogCameraInfo stream_cameras_logged[] = {stream_road_camera_info, stream_wide_road_camera_info, stream_driver_camera_info};
