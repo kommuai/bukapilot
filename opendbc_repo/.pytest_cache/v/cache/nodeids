@@ -1,0 +1,19 @@
+[
+  "opendbc/car/byd/tests/test_atto3_torque_spoof.py::TestAtto3TorqueSpoof::test_only_param1_blocks_pt_torque",
+  "opendbc/car/byd/tests/test_atto3_torque_spoof.py::TestAtto3TorqueSpoof::test_spoof_payload_holds_nonzero_torque",
+  "opendbc/car/byd/tests/test_seal6_radar_interface.py::TestSeal6RadarInterface::test_closer_side_return_dropped_if_confirmed_centered_radar_target_exists",
+  "opendbc/car/byd/tests/test_seal6_radar_interface.py::TestSeal6RadarInterface::test_event_clock_rewind_clears_tracks",
+  "opendbc/car/byd/tests/test_seal6_radar_interface.py::TestSeal6RadarInterface::test_freshness_gap_returns_empty_radar_data_once",
+  "opendbc/car/byd/tests/test_seal6_radar_interface.py::TestSeal6RadarInterface::test_low_speed_range_snap_is_rejected",
+  "opendbc/car/byd/tests/test_seal6_radar_interface.py::TestSeal6RadarInterface::test_radar_only_side_return_remains_when_no_centered_competitor_exists",
+  "opendbc/car/byd/tests/test_seal6_radar_interface.py::TestSeal6RadarInterface::test_recycled_slot_gets_new_id_when_motion_does_not_match",
+  "opendbc/car/byd/tests/test_seal6_radar_interface.py::TestSeal6RadarInterface::test_replay_uses_log_clock_instead_of_file_read_wall_time",
+  "opendbc/car/byd/tests/test_seal6_radar_interface.py::TestSeal6RadarInterface::test_seal6_uses_record_valid_flags_and_dbc_scaled_yrel",
+  "opendbc/car/byd/tests/test_seal6_radar_interface.py::TestSeal6RadarInterface::test_side_return_filter_is_inactive_above_low_speed",
+  "opendbc/car/byd/tests/test_seal6_radar_interface.py::TestSeal6RadarInterface::test_software_track_id_follows_object_to_new_slot",
+  "opendbc/car/byd/tests/test_seal6_radar_interface.py::TestSeal6RadarInterface::test_stable_co_moving_lead_is_not_rejected",
+  "opendbc/car/byd/tests/test_seal6_radar_interface.py::TestSeal6RadarInterface::test_unconfirmed_centered_return_does_not_suppress_side_return",
+  "opendbc/car/byd/tests/test_sealion8_dmi.py::TestSealion8Dmi::test_diagnostic_profile_cannot_send_control_frames",
+  "opendbc/car/byd/tests/test_sealion8_dmi.py::TestSealion8Dmi::test_dmi_state_fields_decode",
+  "opendbc/car/byd/tests/test_sealion8_dmi.py::TestSealion8Dmi::test_sealion8_uses_captured_wheel_speed_and_status_buses"
+]
