@@ -6,6 +6,7 @@ import subprocess
 from time import monotonic, sleep
 from queue import Empty, SimpleQueue
 from bluezero import adapter, peripheral
+from openpilot.common.hardware import KA2
 from openpilot.common.swaglog import cloudlog
 
 # --- MALLOC SAFETY INITIALISATION ---
@@ -75,6 +76,10 @@ class BLEBridge:
     self.dev.on_connect = self.on_connect
     self.dev.on_disconnect = self.on_disconnect
     self.connected = False
+    self._require_authenticated_peer = KA2
+    self._peer_authenticated = not KA2
+    self._connected_peer_address = None
+    self._authenticated_peer_address = None
     self.on_connect_callback = None
     self.on_disconnect_callback = None
 
@@ -86,6 +91,12 @@ class BLEBridge:
 
   def on_connect(self, dev):
     self.connected = True
+    self._connected_peer_address = getattr(dev, "address", None)
+    if self._require_authenticated_peer:
+      # GATT connection alone does not establish a trusted peer. No KA2
+      # pairing/authentication policy is integrated yet, so TX remains closed.
+      self._peer_authenticated = False
+      self._authenticated_peer_address = None
     print(f"BLE Connected: {dev.address}")
     if self.on_connect_callback:
       try:
@@ -95,6 +106,10 @@ class BLEBridge:
 
   def on_disconnect(self, adapter_addr, dev_addr):
     self.connected = False
+    self._connected_peer_address = None
+    if self._require_authenticated_peer:
+      self._peer_authenticated = False
+      self._authenticated_peer_address = None
     print(f"BLE Disconnected: {dev_addr}")
     if self.on_disconnect_callback:
       try:
@@ -108,10 +123,20 @@ class BLEBridge:
 
   def on_write(self, value, options):
     """Receive bytes from phone and store in queue."""
+    if not self._app_payload_allowed():
+      return
     self.rx_queue.put(bytes(value))
+
+  def _app_payload_allowed(self):
+    if not self._require_authenticated_peer:
+      return True
+    return (self.connected and self._peer_authenticated and self._connected_peer_address is not None
+            and self._authenticated_peer_address == self._connected_peer_address)
 
   def send(self, payload: bytes):
     """Send bytes to phone via BLE."""
+    if not self._app_payload_allowed():
+      return
     self._check_fork()
     if not (tx_char := self.tx_char):
       return
@@ -148,7 +173,7 @@ class BLEBridge:
 
   def chunk_and_send(self, channel: int, payload: bytes, CHUNK_SIZE=240):
     """Split payload into BLE chunks and send."""
-    if CHUNK_SIZE <= 0:
+    if not self._app_payload_allowed() or CHUNK_SIZE <= 0:
       return
     if not self.tx_char:
       return

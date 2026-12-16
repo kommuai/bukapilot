@@ -28,7 +28,7 @@ from openpilot.selfdrive.appbridged.nav_route_transfer import NavRouteTransfer, 
 from openpilot.selfdrive.nav.navigationd_policy import nav_location_sources_match
 import json
 from openpilot.common.hardware import HARDWARE, KA2
-from opendbc.car.car_helpers import supported_cars
+from opendbc.car.car_helpers import interface_names
 from openpilot.common.features import Features
 from openpilot.selfdrive.appbridged.ble_helper import BLEBridge, ChunkReceiver
 from openpilot.selfdrive.appbridged.hardware_helper import HardwareHelper
@@ -117,11 +117,13 @@ def remote_message_is_allowed(message, dongle_id, *, ka2):
   """Gate incoming commands; KA2 has no authenticated BLE session contract yet."""
   if not isinstance(message, dict):
     return False
+  msg_type = message.get("msgType")
+  if not isinstance(msg_type, str):
+    return False
   if ka2:
-    # Only page selection and ACK flow control are safe before BlueZ pairing
-    # authorization is evidenced. Client-provided devMode/deviceList are not
-    # credentials and cannot enable settings, update, Wi-Fi, or SD commands.
-    return message.get("msgType") in {"curPage", "latestAck"}
+    # No authenticated current-peer contract exists on KA2. Reject every
+    # command, including channel selection, until one is implemented.
+    return False
   device_list = message.get("deviceList", ())
   if not isinstance(device_list, (list, tuple)):
     device_list = ()
@@ -237,7 +239,7 @@ UPDATE_PROCESS = "system.updated.updated"
 features = Features()
 
 # Call functions with cached values only once
-SUPPORTED_CARS = supported_cars()
+SUPPORTED_CARS = sorted(model for models in interface_names.values() for model in models)
 GIT_COMMIT = get_commit()[:7]
 CUR_VERSION = get_version()
 OS_VERSION = HARDWARE.get_os_version()
