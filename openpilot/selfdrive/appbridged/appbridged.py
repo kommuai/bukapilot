@@ -27,7 +27,7 @@ from openpilot.selfdrive.selfdrived.events import ET
 from openpilot.selfdrive.appbridged.nav_route_transfer import NavRouteTransfer, ROUTE_TRANSFER_IDLE_TIMEOUT_SECONDS
 from openpilot.selfdrive.nav.navigationd_policy import nav_location_sources_match
 import json
-from openpilot.common.hardware import HARDWARE
+from openpilot.common.hardware import HARDWARE, KA2
 from opendbc.car.car_helpers import supported_cars
 from openpilot.common.features import Features
 from openpilot.selfdrive.appbridged.ble_helper import BLEBridge, ChunkReceiver
@@ -111,6 +111,21 @@ NAV_ROUTE_SELECTION_MAX_PARTS = 255
 NAV_ROUTE_SELECTION_MAX_CANDIDATES = 16
 NAV_ROUTE_SELECTION_MAX_SET_BYTES = 4 * 1024 * 1024
 NAV_ROUTE_SELECTION_IDLE_TIMEOUT_SEC = ROUTE_TRANSFER_IDLE_TIMEOUT_SECONDS
+
+
+def remote_message_is_allowed(message, dongle_id, *, ka2):
+  """Gate incoming commands; KA2 has no authenticated BLE session contract yet."""
+  if not isinstance(message, dict):
+    return False
+  if ka2:
+    # Only page selection and ACK flow control are safe before BlueZ pairing
+    # authorization is evidenced. Client-provided devMode/deviceList are not
+    # credentials and cannot enable settings, update, Wi-Fi, or SD commands.
+    return message.get("msgType") in {"curPage", "latestAck"}
+  device_list = message.get("deviceList", ())
+  if not isinstance(device_list, (list, tuple)):
+    device_list = ()
+  return bool(message.get("devMode")) or dongle_id in device_list
 
 
 def _nav_validate_candidate_manifest(candidate_set_id, active_route_id, candidates):
@@ -323,6 +338,7 @@ class AppBridge:
   """Handles visualisation and settings BLE streams."""
   def __init__(self, sm=None):
     self.ble = BLEBridge()
+    self._ka2_commands_blocked_logged = False
     self.sm = sm if sm else messaging.SubMaster([
       'modelV2', 'selfdriveState', 'radarState', 'liveCalibration',
       'driverMonitoringState', 'carState', 'carControl', 'carOutput',
@@ -2505,9 +2521,13 @@ class AppBridge:
     except Exception as e:
       cloudlog.error(f"msgpack unpack error: {e}")
       return None
-    device_list = m.pop('deviceList', []) # Always pop
-    if not m.pop('devMode', False) and DONGLE_ID not in device_list:
+    if not remote_message_is_allowed(m, DONGLE_ID, ka2=KA2):
+      if KA2 and not self._ka2_commands_blocked_logged:
+        cloudlog.warning("appbridged: KA2 BLE settings commands disabled until an authenticated pairing contract is available")
+        self._ka2_commands_blocked_logged = True
       return None
+    m.pop('deviceList', None)
+    m.pop('devMode', None)
     if m.get('msgType') == 'curPage':
       if c != self.send_channel:
         self._latest_ack_supported = False

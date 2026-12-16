@@ -38,6 +38,40 @@ def git(*args, stdin=None, check=True):
 ROOT, GIT_DIR = map(Path, git("rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir").decode().splitlines())
 STORE = GIT_DIR / "lfs" / "objects"
 LFS_MEDIA_TYPE = "application/vnd.git-lfs+json"
+MAX_LFS_BATCH_RESPONSE_SIZE = 4 << 20
+
+
+def is_gitlab_https_url(url):
+  try:
+    parsed = urllib.parse.urlsplit(url)
+    port = parsed.port
+  except (TypeError, ValueError):
+    return False
+  return (parsed.scheme == "https" and parsed.hostname == "gitlab.com" and port in (None, 443)
+          and parsed.username is None and parsed.password is None and not parsed.fragment)
+
+
+class GitLabRedirectHandler(urllib.request.HTTPRedirectHandler):
+  def redirect_request(self, req, fp, code, msg, headers, newurl):
+    if not is_gitlab_https_url(newurl):
+      raise urllib.error.HTTPError(req.full_url, code, "refusing untrusted Git LFS redirect", headers, fp)
+    return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def urlopen_gitlab(request, timeout):
+  return urllib.request.build_opener(GitLabRedirectHandler()).open(request, timeout=timeout)
+
+
+def read_limited(response, limit):
+  data = bytearray()
+  while len(data) <= limit:
+    chunk = response.read(min(64 * 1024, limit + 1 - len(data)))
+    if not chunk:
+      break
+    data.extend(chunk)
+  if len(data) > limit:
+    raise RuntimeError("Git LFS batch response exceeds size limit")
+  return bytes(data)
 
 
 def git_lfs_batch_url():
@@ -47,10 +81,10 @@ def git_lfs_batch_url():
     value = git("config", "--file", str(config_path), "--get", "lfs.url", check=False).decode().strip()
   if not value:
     return None
-  parsed = urllib.parse.urlsplit(value)
   # The fallback is intentionally limited to the configured GitLab LFS store.
-  if parsed.scheme != "https" or parsed.hostname != "gitlab.com" or parsed.username or parsed.password:
+  if not is_gitlab_https_url(value):
     return None
+  parsed = urllib.parse.urlsplit(value)
   path = parsed.path.rstrip("/")
   if not path.endswith("/objects/batch"):
     path += "/objects/batch"
@@ -221,8 +255,8 @@ def gitlab_batch(objects):
       "Accept": LFS_MEDIA_TYPE,
       "Content-Type": LFS_MEDIA_TYPE,
     })
-    with urllib.request.urlopen(request, timeout=30) as response:
-      result = json.load(response)
+    with urlopen_gitlab(request, timeout=30) as response:
+      result = json.loads(read_limited(response, MAX_LFS_BATCH_RESPONSE_SIZE))
     found.update((item["oid"], item) for item in result.get("objects", []))
   return found
 
@@ -238,9 +272,34 @@ def download_gitlab(oid, size, path):
       action = item.get("actions", {}).get("download")
       if not action or not action.get("href"):
         raise RuntimeError(f"LFS endpoint did not provide a download action for {oid}")
-      request = urllib.request.Request(action["href"], headers=action.get("header", {}))
-      with urllib.request.urlopen(request, timeout=60) as response, path.open("wb") as out:
-        shutil.copyfileobj(response, out, length=1024 * 1024)
+      action_url = action["href"]
+      if not is_gitlab_https_url(action_url):
+        raise RuntimeError("LFS endpoint returned an untrusted download action URL")
+      action_headers = action.get("header", {})
+      if not isinstance(action_headers, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in action_headers.items()):
+        raise RuntimeError("LFS endpoint returned invalid download action headers")
+      forbidden_headers = {"host", "connection", "content-length", "transfer-encoding", "proxy-authorization", "proxy-connection"}
+      if any(k.lower() in forbidden_headers or k.lower().startswith("proxy-") for k in action_headers):
+        raise RuntimeError("LFS endpoint returned unsafe download action headers")
+      request = urllib.request.Request(action_url, headers=action_headers)
+      with urlopen_gitlab(request, timeout=60) as response:
+        content_length = response.headers.get("Content-Length")
+        if content_length is not None:
+          try:
+            response_size = int(content_length)
+          except ValueError as error:
+            raise RuntimeError("LFS download returned an invalid Content-Length") from error
+          if response_size != size:
+            raise RuntimeError(f"LFS download length mismatch for {oid}: expected {size}, got {response_size}")
+        written = 0
+        with path.open("wb") as out:
+          while chunk := response.read(min(1024 * 1024, size - written + 1)):
+            written += len(chunk)
+            if written > size:
+              raise RuntimeError(f"LFS download exceeded declared size for {oid}")
+            out.write(chunk)
+        if written != size:
+          raise RuntimeError(f"LFS download length mismatch for {oid}: expected {size}, got {written}")
       return
     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError) as error:
       retryable = not isinstance(error, urllib.error.HTTPError) or error.code in (408, 429) or 500 <= error.code < 600

@@ -112,7 +112,7 @@ void CameraState::camera_open(int camera_num_) {
   if (!ka2->open(this)) {
     LOGE("camera %d: KA2 backend open failed", camera_num);
     enabled = false;
-    ka2.reset();
+    camera_close();
   }
 }
 
@@ -362,16 +362,15 @@ void CameraState::cancel_unpublished_frame(int idx) {
 
 void cameras_init(VisionIpcServer *v, MultiCameraState *s) {
   s->vipc_server = v;
-  s->driver_cam.camera_init(v, VISION_STREAM_DRIVER);
-  s->road_cam.camera_init(v, VISION_STREAM_ROAD);
+  s->driver_cam.camera_init(v, VISION_STREAM_CABIN);
+  s->road_cam.camera_init(v, VISION_STREAM_NARROW_ROAD);
   s->wide_road_cam.camera_init(v, VISION_STREAM_WIDE_ROAD);
-  s->pm = new PubMaster({"roadCameraState", "driverCameraState", "wideRoadCameraState", "thumbnail"});
+  s->pm = new PubMaster({"narrowRoadCameraState", "cabinCameraState", "wideRoadCameraState", "thumbnail"});
 }
 
 bool cameras_open(MultiCameraState *s) {
   if (!Ka2CameraBackend::prepare_system(s)) return false;
-  Ka2CameraBackend::prepare_isp_all(s);
-  return true;
+  return Ka2CameraBackend::prepare_isp_all(s);
 }
 
 void CameraState::camera_close() {
@@ -421,27 +420,27 @@ void cameras_close(MultiCameraState *s) {
   delete s->pm;
 }
 
-static void process_driver_camera(MultiCameraState *s, CameraState *c) {
+static void process_cabin_camera(MultiCameraState *s, CameraState *c) {
   MessageBuilder msg;
-  auto framed = msg.initEvent().initDriverCameraState();
+  auto framed = msg.initEvent().initCabinCameraState();
   fill_frame_data(framed, c->buf.cur_frame_data);
-  s->pm->send("driverCameraState", msg);
+  s->pm->send("cabinCameraState", msg);
 }
 
 static void process_road_camera(MultiCameraState *s, CameraState *c) {
   const CameraBuf *b = &c->buf;
   MessageBuilder msg;
-  auto framed = c == &s->road_cam ? msg.initEvent().initRoadCameraState() : msg.initEvent().initWideRoadCameraState();
+  auto framed = c == &s->road_cam ? msg.initEvent().initNarrowRoadCameraState() : msg.initEvent().initWideRoadCameraState();
   fill_frame_data(framed, b->cur_frame_data);
-  s->pm->send(c == &s->road_cam ? "roadCameraState" : "wideRoadCameraState", msg);
+  s->pm->send(c == &s->road_cam ? "narrowRoadCameraState" : "wideRoadCameraState", msg);
 }
 
 void cameras_run(MultiCameraState *s) {
   VisionIpcFrameLeaseServer lease_server;
   const auto camera_for_stream = [s](VisionStreamType stream) -> CameraState * {
     switch (stream) {
-      case VISION_STREAM_ROAD: return &s->road_cam;
-      case VISION_STREAM_DRIVER: return &s->driver_cam;
+      case VISION_STREAM_NARROW_ROAD: return &s->road_cam;
+      case VISION_STREAM_CABIN: return &s->driver_cam;
       case VISION_STREAM_WIDE_ROAD: return &s->wide_road_cam;
       default: return nullptr;
     }
@@ -475,12 +474,20 @@ void cameras_run(MultiCameraState *s) {
     do_exit = true;
   }
 
+  if (!Ka2CameraBackend::synced_stream_and_start(s)) {
+    LOGE("camerad: narrow road camera failed to start; stopping camera publication");
+    do_exit = true;
+    lease_server.stop();
+    if (s->vipc_server) s->vipc_server->stop_listener();
+    stop_thumbnail_worker();
+    cameras_close(s);
+    return;
+  }
+
   std::vector<std::thread> threads;
-  if (s->driver_cam.enabled) threads.push_back(start_process_thread(s, &s->driver_cam, process_driver_camera));
+  if (s->driver_cam.enabled) threads.push_back(start_process_thread(s, &s->driver_cam, process_cabin_camera));
   if (s->road_cam.enabled) threads.push_back(start_process_thread(s, &s->road_cam, process_road_camera));
   if (s->wide_road_cam.enabled) threads.push_back(start_process_thread(s, &s->wide_road_cam, process_road_camera));
-
-  Ka2CameraBackend::synced_stream_and_start(s);
 
   while (!do_exit) {
     pollfd fds[3] = {};

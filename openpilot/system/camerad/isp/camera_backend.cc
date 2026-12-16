@@ -65,6 +65,12 @@ bool i2c_write_reg8(int fd, uint16_t addr, uint16_t reg, uint8_t val) {
   return i2c_write_msgs(fd, &msg, 1);
 }
 
+void disable_camera_startup(CameraState *cam, const char *stage) {
+  LOGE("camera %d: disabling stream after ISP %s failure", cam->camera_num, stage);
+  cam->enabled = false;
+  cam->camera_close();
+}
+
 void update_max(std::atomic<uint64_t> &metric, uint64_t value) {
   uint64_t previous = metric.load(std::memory_order_relaxed);
   while (previous < value &&
@@ -942,39 +948,53 @@ bool Ka2CameraBackend::prepare_system(MultiCameraState *s) {
   s->wide_road_cam.camera_open(0);
   s->road_cam.camera_open(1);
   s->driver_cam.camera_open(2);
-  return s->wide_road_cam.enabled && s->road_cam.enabled && s->driver_cam.enabled;
+  // The narrow road stream is required for model input. The other camera
+  // streams fail independently and must not keep a healthy road camera down.
+  return s->road_cam.enabled;
 }
 
-void Ka2CameraBackend::prepare_isp_all(MultiCameraState *s) {
+bool Ka2CameraBackend::prepare_isp_all(MultiCameraState *s) {
   CameraState *cams[3] = {&s->wide_road_cam, &s->road_cam, &s->driver_cam};
   for (int i = 0; i < 3; i++) {
-    if (!cams[i]->enabled || !cams[i]->ka2 || !cams[i]->ka2->isp() || !cams[i]->ka2->isp()->active()) continue;
-    if (!cams[i]->ka2->isp()->prepare()) {
-      LOGE("camera %d: CamHw prepare failed", cams[i]->camera_num);
+    CameraState *cam = cams[i];
+    if (!cam->enabled) continue;
+    if (!cam->ka2 || !cam->ka2->isp() || !cam->ka2->isp()->active()) {
+      disable_camera_startup(cam, "controller initialization");
+      continue;
+    }
+    if (!cam->ka2->isp()->prepare()) {
+      disable_camera_startup(cam, "prepare");
       continue;
     }
     // RKAIQ prepare applies one stock-AE initialization result before the
     // custom handler is enabled. Reassert the physical HDR4 VTS afterward,
     // while the sensor is still in standby, so that result cannot reduce the
     // sensor's 20 FPS timing.
-    if (!cams[i]->ka2->seed_external_exposure(cams[i])) {
-      LOGE("camera %d: failed to reassert initial external exposure", cams[i]->camera_num);
+    if (!cam->ka2->seed_external_exposure(cam)) {
+      disable_camera_startup(cam, "initial exposure seed");
     }
   }
+  return s->road_cam.enabled;
 }
 
-void Ka2CameraBackend::synced_stream_and_start(MultiCameraState *s) {
+bool Ka2CameraBackend::synced_stream_and_start(MultiCameraState *s) {
   CameraState *cams[3] = {&s->wide_road_cam, &s->road_cam, &s->driver_cam};
 
   for (int i = 0; i < 3; i++) {
-    if (!cams[i]->enabled || !cams[i]->ka2 || !cams[i]->ka2->isp() || !cams[i]->ka2->isp()->active()) continue;
-    if (!cams[i]->ka2->isp()->start()) {
-      LOGE("camera %d: CamHw start failed", cams[i]->camera_num);
+    CameraState *cam = cams[i];
+    if (!cam->enabled) continue;
+    if (!cam->ka2 || !cam->ka2->isp() || !cam->ka2->isp()->active()) {
+      disable_camera_startup(cam, "start readiness");
+      continue;
+    }
+    if (!cam->ka2->isp()->start()) {
+      disable_camera_startup(cam, "start");
     }
   }
 
   for (int i = 0; i < 3; i++) {
     if (cams[i]->enabled) cams[i]->queue_all_buffers();
+    if (!cams[i]->enabled && cams[i]->video_fd.fd_ >= 0) cams[i]->camera_close();
   }
 
   for (int i = 0; i < 3; i++) {
@@ -986,6 +1006,7 @@ void Ka2CameraBackend::synced_stream_and_start(MultiCameraState *s) {
     if (ioctl(cams[i]->video_fd, VIDIOC_STREAMON, &cams[i]->fmt.type) < 0) {
       LOGE("camera %d: VIDIOC_STREAMON failed errno=%d '%s'", cams[i]->camera_num, errno, strerror(errno));
       cams[i]->enabled = false;
+      cams[i]->camera_close();
       continue;
     }
     if (cams[i]->ka2) {
@@ -993,4 +1014,5 @@ void Ka2CameraBackend::synced_stream_and_start(MultiCameraState *s) {
       cams[i]->ka2->apply_flips(cams[i]);
     }
   }
+  return s->road_cam.enabled;
 }
