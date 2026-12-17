@@ -14,6 +14,9 @@ if device == 'KA2':
   camera_obj = camerad_env.Object(camerad_src)
   camerad_env.Program('camerad', ['main.cc', camera_obj], LIBS=libs)
 
+  if GetOption('extras') and arch == 'x86_64':
+    camerad_env.Program('test/test_ae_gray', ['test/test_ae_gray.cc', camera_obj], LIBS=libs)
+
 elif arch != "Darwin":
   libs = [common, messaging, visionipc]
   camera_obj = env.Object(['cameras/camera_qcom2.cc', 'cameras/camera_common.cc', 'cameras/spectra.cc',
