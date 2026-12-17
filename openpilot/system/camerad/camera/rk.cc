@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "cereal/visionstream.h"
 #include "common/swaglog.h"
 #include "msgq/visionipc/frame_lease.h"
 

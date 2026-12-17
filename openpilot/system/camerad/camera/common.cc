@@ -10,7 +10,9 @@
 #include <vector>
 
 #include <jpeglib.h>
+#ifndef RK3588
 #include "third_party/libyuv/include/libyuv.h"
+#endif
 #include "rga/rga.h"
 #include "rga/im2d.h"
 
@@ -411,6 +413,17 @@ static void publish_thumbnail(PubMaster *pm, ThumbnailJob &job) {
   if (job.v_plane.size() != uv_size) job.v_plane.resize(uv_size);
   const uint8_t *ty = job.resized_nv12.data();
   const uint8_t *tuv = ty + (size_t)tw * th;
+#ifdef RK3588
+  for (int row = 0; row < th; row++) {
+    memcpy(job.y_plane.data() + row * tw, ty + row * tw, tw);
+  }
+  for (int row = 0; row < th / 2; row++) {
+    for (int col = 0; col < tw / 2; col++) {
+      job.u_plane[(size_t)row * (tw / 2) + col] = tuv[row * tw + col * 2];
+      job.v_plane[(size_t)row * (tw / 2) + col] = tuv[row * tw + col * 2 + 1];
+    }
+  }
+#else
   int cvt_small = libyuv::NV12ToI420(ty, tw,
                                      tuv, tw,
                                      job.y_plane.data(), tw,
@@ -418,6 +431,7 @@ static void publish_thumbnail(PubMaster *pm, ThumbnailJob &job) {
                                      job.v_plane.data(), tw / 2,
                                      tw, th);
   if (cvt_small != 0) return;
+#endif
 
   unsigned char *out_buffer = nullptr;
   unsigned long out_size = 0;
@@ -471,10 +485,10 @@ static void publish_thumbnail(PubMaster *pm, ThumbnailJob &job) {
 }
 
 void camerad_thread() {
-  cl_device_id device_id = nullptr;
   cl_context context = nullptr;
 
 #if !defined(RK3588)
+  cl_device_id device_id = nullptr;
   cl_device_id cl_device = cl_get_device_id_optional(CL_DEVICE_TYPE_DEFAULT);
   if (cl_device) {
     cl_platform_id device_platform;
@@ -503,7 +517,11 @@ void camerad_thread() {
 
   {
     MultiCameraState cameras = {};
+#if defined(RK3588)
+    VisionIpcServer vipc_server("camerad");
+#else
     VisionIpcServer vipc_server("camerad", device_id, context);
+#endif
 
     if (!cameras_open(&cameras)) {
       LOGE("camerad: camera startup failed; exiting");

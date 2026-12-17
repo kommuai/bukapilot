@@ -14,7 +14,7 @@
 #include "common/swaglog.h"
 #include "system/camerad/camera/rk.h"
 #include "system/camerad/isp/pwl_regs.h"
-#include "third_party/linux/include/v4l2-controls.h"
+#include <linux/v4l2-controls.h>
 
 namespace {
 

@@ -25,7 +25,11 @@ const uint32_t VS_TIME_MAX_OX03C10 = 34;  // vs < 35
 
 OX03C10::OX03C10() {
   image_sensor = cereal::FrameData::ImageSensor::OX03C10;
+#ifdef RK3588
+  bayer_pattern = 0;
+#else
   bayer_pattern = CAM_ISP_PATTERN_BAYER_GRGRGR;
+#endif
   pixel_size_mm = 0.003;
   data_word = false;
   frame_width = 1928;
@@ -39,7 +43,11 @@ OX03C10::OX03C10() {
   probe_reg_addr = 0x300a;
   probe_expected_data = 0x5803;
   bits_per_pixel = 12;
+#ifdef RK3588
+  mipi_format = kCsi2Raw12;
+#else
   mipi_format = CAM_FORMAT_MIPI_RAW_12;
+#endif
   frame_data_type = kCsi2Raw12;
   mclk_frequency = 24000000; // Hz
 

@@ -52,34 +52,49 @@ def compile_model(onnx_path, pkl_path):
     Action(cmd, "  [ONNX] $TARGET"),
   )
 
-compile_model('models/dmonitoring_model.onnx', 'models/dmonitoring_model_tinygrad.pkl')
-compile_model('models/driving_supercombo.onnx', 'models/driving_tinygrad.pkl')
+
+def git_lfs_pointer(rel_path):
+  try:
+    with open(File(rel_path).abspath, 'rb') as f:
+      return f.read(7) == b'version'
+  except OSError:
+    return True
+
+
+# KA2 defaults to RKNN at runtime; tinygrad ONNX/warps need materialized models and are optional.
+ka2_skip_tinygrad = device == 'KA2' and os.environ.get('COMPILE_TINYGRAD', '0') != '1'
+driving_onnx_ok = not git_lfs_pointer('models/driving_supercombo.onnx')
+dm_onnx_ok = not git_lfs_pointer('models/dmonitoring_model.onnx')
+if ka2_skip_tinygrad:
+  print("\033[93mmodeld: KA2 skipping tinygrad ONNX/warp compile (COMPILE_TINYGRAD=1 to enable)\033[0m")
+elif driving_onnx_ok and dm_onnx_ok:
+  compile_model('models/dmonitoring_model.onnx', 'models/dmonitoring_model_tinygrad.pkl')
+  compile_model('models/driving_supercombo.onnx', 'models/driving_tinygrad.pkl')
+else:
+  print("\033[93mmodeld: ONNX looks like a git-lfs pointer; skipping tinygrad compile\033[0m")
 
 if device == 'KA2':
-  # RK3588's RKNN backend is built beside the upstream Tinygrad artifacts so the
-  # runtime backend selector can use either implementation.
-  lenvCython = envCython.Clone()
+  # RKNN C++ runners; Python uses runners/*_rknn.py (rknnlite) until legacy Cython bindings are ported.
   rknn_rpath = ["/usr/local/lib", "/system/vendor/lib64", "/usr/lib/aarch64-linux-gnu"]
   for name in ('rknnmodel', 'driving_rknnmodel', 'dmonitoring_rknnmodel'):
-    model_lib = lenv.Library(name, [f'runners/{name}.cc'])
-    lenvCython.Program(f'runners/{name}_pyx.so', f'runners/{name}_pyx.pyx',
-                       LIBS=[model_lib, 'rknnrt', 'pthread'], RPATH=rknn_rpath)
+    lenv.Library(name, [f'runners/{name}.cc'], LIBS=['rknnrt'], RPATH=rknn_rpath)
 
-model_w, model_h = MEDMODEL_INPUT_SIZE
-for cam_w, cam_h in camera_configs:
-  warp_pkl_path = File(f"models/driving_warp_{cam_w}x{cam_h}_tinygrad.pkl").abspath
-  stride, y_height, uv_height, _ = get_nv12_info(cam_w, cam_h)
-  cmd = (f'{tg_flags} {mac_brew_string} {taskset}python3 "{compiler}/compile_warp.py" '
-         f'--frame {cam_w},{cam_h},{stride},{y_height},{uv_height},{stride * (y_height + uv_height)} '
-         f'--warp-to {model_w}x{model_h} --layout yuv420 --frames 2 '
-         f'--output {warp_pkl_path}')
-  lenv.Command(warp_pkl_path, tinygrad_files + warp_deps + [Value(cmd)], cmd)
+if not ka2_skip_tinygrad and driving_onnx_ok and dm_onnx_ok:
+  model_w, model_h = MEDMODEL_INPUT_SIZE
+  for cam_w, cam_h in camera_configs:
+    warp_pkl_path = File(f"models/driving_warp_{cam_w}x{cam_h}_tinygrad.pkl").abspath
+    stride, y_height, uv_height, _ = get_nv12_info(cam_w, cam_h)
+    cmd = (f'{tg_flags} {mac_brew_string} {taskset}python3 "{compiler}/compile_warp.py" '
+           f'--frame {cam_w},{cam_h},{stride},{y_height},{uv_height},{stride * (y_height + uv_height)} '
+           f'--warp-to {model_w}x{model_h} --layout yuv420 --frames 2 '
+           f'--output {warp_pkl_path}')
+    lenv.Command(warp_pkl_path, tinygrad_files + warp_deps + [Value(cmd)], cmd)
 
-dm_w, dm_h = DM_INPUT_SIZE
-for cam_w, cam_h in camera_configs:
-  dm_pkl_path = File(f"models/dm_warp_{cam_w}x{cam_h}_tinygrad.pkl").abspath
-  stride, y_height, uv_height, frame_size = get_nv12_info(cam_w, cam_h)
-  cmd = (f'{tg_flags} {mac_brew_string} python3 "{compiler}/compile_warp.py" '
-         f'--frame {cam_w},{cam_h},{stride},{y_height},{uv_height},{frame_size} --warp-to {dm_w}x{dm_h} '
-         f'--layout luma --border-fill 16 --transform-device NPY --output {dm_pkl_path}')
-  lenv.Command(dm_pkl_path, tinygrad_files + warp_deps + [Value(cmd)], cmd)
+  dm_w, dm_h = DM_INPUT_SIZE
+  for cam_w, cam_h in camera_configs:
+    dm_pkl_path = File(f"models/dm_warp_{cam_w}x{cam_h}_tinygrad.pkl").abspath
+    stride, y_height, uv_height, frame_size = get_nv12_info(cam_w, cam_h)
+    cmd = (f'{tg_flags} {mac_brew_string} python3 "{compiler}/compile_warp.py" '
+           f'--frame {cam_w},{cam_h},{stride},{y_height},{uv_height},{frame_size} --warp-to {dm_w}x{dm_h} '
+           f'--layout luma --border-fill 16 --transform-device NPY --output {dm_pkl_path}')
+    lenv.Command(dm_pkl_path, tinygrad_files + warp_deps + [Value(cmd)], cmd)

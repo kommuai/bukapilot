@@ -7,8 +7,16 @@
 #include <utility>
 #include <vector>
 
+#ifdef RK3588
+struct i2c_random_wr_payload {
+  uint32_t reg_addr;
+  uint32_t reg_data;
+  uint32_t delay;
+};
+#else
 #include "media/cam_isp.h"
 #include "media/cam_sensor.h"
+#endif
 
 #include "cereal/gen/cpp/log.capnp.h"
 #include "system/camerad/sensor/ox03c10_registers.h"
