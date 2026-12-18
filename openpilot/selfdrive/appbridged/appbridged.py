@@ -27,8 +27,8 @@ from openpilot.selfdrive.selfdrived.events import ET
 from openpilot.selfdrive.appbridged.nav_route_transfer import NavRouteTransfer, ROUTE_TRANSFER_IDLE_TIMEOUT_SECONDS
 from openpilot.selfdrive.nav.navigationd_policy import nav_location_sources_match
 import json
-from openpilot.common.hardware import HARDWARE
-from opendbc.car.car_helpers import supported_cars
+from openpilot.common.hardware import HARDWARE, KA2
+from opendbc.car.car_helpers import interface_names
 from openpilot.common.features import Features
 from openpilot.selfdrive.appbridged.ble_helper import BLEBridge, ChunkReceiver
 from openpilot.selfdrive.appbridged.hardware_helper import HardwareHelper
@@ -111,6 +111,23 @@ NAV_ROUTE_SELECTION_MAX_PARTS = 255
 NAV_ROUTE_SELECTION_MAX_CANDIDATES = 16
 NAV_ROUTE_SELECTION_MAX_SET_BYTES = 4 * 1024 * 1024
 NAV_ROUTE_SELECTION_IDLE_TIMEOUT_SEC = ROUTE_TRANSFER_IDLE_TIMEOUT_SECONDS
+
+
+def remote_message_is_allowed(message, dongle_id, *, ka2):
+  """Gate incoming commands; KA2 has no authenticated BLE session contract yet."""
+  if not isinstance(message, dict):
+    return False
+  msg_type = message.get("msgType")
+  if not isinstance(msg_type, str):
+    return False
+  if ka2:
+    # No authenticated current-peer contract exists on KA2. Reject every
+    # command, including channel selection, until one is implemented.
+    return False
+  device_list = message.get("deviceList", ())
+  if not isinstance(device_list, (list, tuple)):
+    device_list = ()
+  return bool(message.get("devMode")) or dongle_id in device_list
 
 
 def _nav_validate_candidate_manifest(candidate_set_id, active_route_id, candidates):
@@ -222,7 +239,7 @@ UPDATE_PROCESS = "system.updated.updated"
 features = Features()
 
 # Call functions with cached values only once
-SUPPORTED_CARS = supported_cars()
+SUPPORTED_CARS = sorted(model for models in interface_names.values() for model in models)
 GIT_COMMIT = get_commit()[:7]
 CUR_VERSION = get_version()
 OS_VERSION = HARDWARE.get_os_version()
@@ -323,10 +340,11 @@ class AppBridge:
   """Handles visualisation and settings BLE streams."""
   def __init__(self, sm=None):
     self.ble = BLEBridge()
+    self._ka2_commands_blocked_logged = False
     self.sm = sm if sm else messaging.SubMaster([
-      'modelV2', 'selfdriveState', 'radarState', 'liveCalibration',
+      'modelV2', 'selfdriveState', 'radarState', 'extrinsicsCalibration',
       'driverMonitoringState', 'carState', 'carControl', 'carOutput',
-      'controlsState', 'liveParameters', 'longitudinalPlan',
+      'controlsState', 'vehicleParameters', 'longitudinalPlan',
       'uploaderState', 'gpsLocation', 'navInstruction'
     ])
     self._event_history = {}
@@ -737,7 +755,7 @@ class AppBridge:
       data["o"] = extract_lead(rd, "leadOne")
       data["t"] = extract_lead(rd, "leadTwo")
       update_dict_from_sm(data, sm["driverMonitoringState"], ["isActiveMode"])
-      data["h"] = sm["liveCalibration"].to_dict().get("height", [None])[0]
+      data["h"] = sm["extrinsicsCalibration"].to_dict().get("height", [None])[0]
       update_dict_from_sm(data, (car_state := sm["carState"]), ["vEgoCluster"])
       update_dict_from_sm(data, car_state.cruiseState, ["speedCluster"])
       data["vCruiseCluster"] = data.pop("speedCluster") * CV.MS_TO_KPH  # Device field is in m/s.
@@ -748,12 +766,12 @@ class AppBridge:
         controls_state = sm['controlsState']
         steering_demand = None
         if controls_state.lateralControlState.which() == 'angleState':
-          if sm.valid.get('carState') and sm.valid.get('liveParameters'):
+          if sm.valid.get('carState') and sm.valid.get('vehicleParameters'):
             car_state = sm['carState']
             speed = float(car_state.vEgo)
             curvature = float(controls_state.curvature)
             desired_curvature = float(controls_state.desiredCurvature)
-            roll = float(sm['liveParameters'].roll)
+            roll = float(sm['vehicleParameters'].roll)
             steering_demand = (curvature * speed ** 2 - roll * ACCELERATION_DUE_TO_GRAVITY) / 3.0 \
               + (desired_curvature - curvature) * speed ** 2
         elif sm.valid.get('carOutput'):
@@ -2505,9 +2523,13 @@ class AppBridge:
     except Exception as e:
       cloudlog.error(f"msgpack unpack error: {e}")
       return None
-    device_list = m.pop('deviceList', []) # Always pop
-    if not m.pop('devMode', False) and DONGLE_ID not in device_list:
+    if not remote_message_is_allowed(m, DONGLE_ID, ka2=KA2):
+      if KA2 and not self._ka2_commands_blocked_logged:
+        cloudlog.warning("appbridged: KA2 BLE settings commands disabled until an authenticated pairing contract is available")
+        self._ka2_commands_blocked_logged = True
       return None
+    m.pop('deviceList', None)
+    m.pop('devMode', None)
     if m.get('msgType') == 'curPage':
       if c != self.send_channel:
         self._latest_ack_supported = False
