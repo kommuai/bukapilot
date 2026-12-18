@@ -43,7 +43,9 @@ static bool test_fault_selected(const char *publish_name, const char *mode) {
 MppEncoder::MppEncoder(const EncoderInfo &encoder_info, int in_width, int in_height)
     : VideoEncoder(encoder_info, in_width, in_height) {
 
-    use_rga_copy = encoder_info.use_rga_copy || in_width != out_width || in_height != out_height;
+    // Live/--stream encoders read copied VisionIPC buffers (mmap), not V4L2 DMA-BUF.
+    use_rga_copy = encoder_info.use_rga_copy || encoder_info.is_live ||
+                   in_width != out_width || in_height != out_height;
 
     alw = use_rga_copy ? MPP_ALIGN(out_width, 16) : MPP_ALIGN(in_width, 16);
     alh = use_rga_copy ? MPP_ALIGN(out_height, 16) : MPP_ALIGN(in_height, 16);
