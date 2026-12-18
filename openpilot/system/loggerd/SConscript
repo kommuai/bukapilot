@@ -9,7 +9,7 @@ if arch == "comma_arm64":
 elif device == "KA2":
   # RK3588 logger path: MPP consumes camerad DMA-BUF frames and RGA handles downscale.
   src += ['encoder/mpp_encoder.cc']
-  libs += ['OpenCL', 'yuv', 'rockchip_mpp', 'rga']
+  libs += ['OpenCL', 'rockchip_mpp', 'rga']
 else:
   src += ['encoder/ffmpeg_encoder.cc']
   if arch == "Darwin":

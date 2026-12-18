@@ -86,6 +86,8 @@ acados_include_dirs = [
 allowed_system_libs = {
   "EGL", "GLESv2", "GL",
   "dl", "drm", "gbm", "m", "pthread",
+  # KA2 camerad / RK stack (device images ship these as system libs)
+  "jpeg", "yuv", "rga", "rkaiq", "OpenCL", "rknnrt",
 }
 
 def _resolve_lib(env, name):

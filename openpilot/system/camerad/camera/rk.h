@@ -4,6 +4,8 @@
 #include <memory>
 #include <mutex>
 
+#include <linux/videodev2.h>
+
 #include "system/camerad/camera/common.h"
 #include "system/camerad/sensor/sensor.h"
 #include "system/camerad/isp/camera_backend.h"

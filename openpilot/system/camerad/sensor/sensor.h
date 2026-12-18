@@ -7,10 +7,18 @@
 #include <utility>
 #include <vector>
 
+#ifdef RK3588
+struct i2c_random_wr_payload {
+  uint32_t reg_addr;
+  uint32_t reg_data;
+  uint32_t delay;
+};
+#else
 #include "media/cam_isp.h"
 #include "media/cam_sensor.h"
+#endif
 
-#include "openpilot/cereal/gen/cpp/log.capnp.h"
+#include "cereal/gen/cpp/log.capnp.h"
 #include "system/camerad/sensor/ox03c10_registers.h"
 
 // CSI-2 data type for the OX03C10 RAW12 stream.
@@ -51,6 +59,8 @@ public:
   uint32_t frame_offset = 0;
   uint32_t extra_height = 0;
   int out_scale = 1;
+  int registers_offset = -1;
+  int stats_offset = -1;
   int hdr_offset = -1;
 
   int exposure_time_min;
