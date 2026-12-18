@@ -681,6 +681,13 @@ class HardwareKa2(HardwareBase):
     return True
 
 
+  def reset_internal_panda(self):
+    # Do not pulse STM32 NRST from the RK3588 (KA2 GPIO). MCU reset can drop VCC4V0_CORE.
+    pass
+
+  def recover_internal_panda(self):
+    pass
+
 if __name__ == "__main__":
   t = HardwareKa2()
   t.configure_modem()

@@ -8,7 +8,7 @@ from openpilot.common.hardware.pc.hardware import HardwarePc
 AGNOS = os.path.isfile('/AGNOS')
 KA2 = os.path.exists('/KA2')
 COMMA_HARDWARE = AGNOS and not KA2
-PC = not AGNOS
+PC = not AGNOS and not KA2
 
 
 if KA2:
