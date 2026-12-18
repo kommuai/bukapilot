@@ -15,17 +15,17 @@ KA2 = os.path.isfile("/KA2")
 PANDA_WAIT_S = 10 if KA2 else 1
 
 
-def panda_ready(*, check_fw: bool = True) -> bool:
+def panda_ready() -> bool:
   """Is the panda up and running the firmware we ship?"""
   try:
     if not Panda.wait_for_panda(None, timeout=PANDA_WAIT_S):
       cloudlog.warning("no panda found")
       return False
     with Panda(cli=False) as p:
-      if check_fw and p.bootstub:
+      if p.bootstub:
         cloudlog.warning(f"panda stuck in bootstub, version {p.get_version()}")
         return False
-      if check_fw and not p.up_to_date():
+      if not p.up_to_date():
         cloudlog.warning(f"panda firmware out of date, version {p.get_version()}")
         return False
       return True
@@ -34,22 +34,10 @@ def panda_ready(*, check_fw: bool = True) -> bool:
     return False
 
 
-def flash_panda_spi_only() -> None:
-  """KA2 / Kedua: flash over SPI only. Caller must ensure bootstub is already safe."""
-  cloudlog.warning("flashing panda (KA2 SPI-only)")
-  assert Panda.wait_for_panda(None, timeout=15), "internal panda not on SPI"
-  with Panda(cli=False) as p:
-    if not p.bootstub:
-      raise RuntimeError("KA2: refuse flash from app — use safe bootstub + --spi-only")
-    p.flash(reconnect=False)
-  cloudlog.warning("done flashing panda (KA2)")
-
-
 def flash_panda() -> None:
   """Reflash bootstub + app from the ST bootloader. Works from any state the panda can be in."""
   if KA2:
-    flash_panda_spi_only()
-    return
+    raise RuntimeError("KA2 automatic Panda flashing is disabled; wait for a compatible app firmware")
 
   cloudlog.warning("flashing panda")
   HARDWARE.recover_internal_panda()
@@ -64,21 +52,18 @@ def flash_panda() -> None:
 
 
 def ka2_wait_and_connect() -> bool:
-  """Camera-style: wait for SPI panda; never SoC NRST; never auto-flash on ready failure."""
+  """Wait for a compatible Panda app over USB; never reset or auto-flash on KA2."""
   if not Panda.wait_for_panda(None, timeout=10):
-    cloudlog.info("KA2: no panda on SPI yet")
+    cloudlog.info("KA2: no Panda detected")
     return False
 
-  if panda_ready(check_fw=True):
+  if panda_ready():
     return True
 
   try:
     with Panda(cli=False) as p:
-      cloudlog.warning(
-        "KA2: panda not ready (bootstub=%s ver=%s) — waiting without boardd or auto-flash",
-        p.bootstub,
-        p.get_version(),
-      )
+      cloudlog.warning("KA2: panda not ready (bootstub=%s ver=%s) — waiting without boardd or auto-flash",
+                       p.bootstub, p.get_version())
   except Exception:
     cloudlog.exception("KA2: panda present but health/version check failed")
 
