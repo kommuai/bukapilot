@@ -2,7 +2,7 @@
 """
 Indicator LED Service (indicatord) — state-change only, uses process preemption for blink
 
-- Subscribes to selfdriveState (active, alertType) and driverCameraState (integLines for brightness).
+- Subscribes to selfdriveState (active, alertType) and cabinCameraState (integLines for brightness).
 - Only updates LEDs when (color, mode, rate) changes.
 - Blink runs "indefinitely" (duration=600s) but is preempted instantly when the state changes.
 - Not-running fallback to solid YELLOW if selfdriveState stalls or is unavailable.
@@ -30,7 +30,7 @@ class AlertLEDService:
         integ_max: int = 892,
         not_running_brightness: str = "200",
         topic_cs: str = "selfdriveState",
-        topic_dc: str = "driverCameraState",
+        topic_dc: str = "cabinCameraState",
         topic_model: str = "modelV2",
         base_poll_ms: int = 500,
         overrides: Optional[Dict[str, Tuple[str, str, Optional[str]]]] = None,
