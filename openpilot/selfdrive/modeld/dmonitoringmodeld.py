@@ -28,6 +28,8 @@ DMONITORING_RKNN_PATH = MODELS_DIR / 'dmonitoring_model.rknn'
 
 def _use_rknn_dmonitoring() -> bool:
   """Select the optional RKNN backend on KA2, with an explicit override."""
+  if os.getenv('USE_RKNN', '').strip() == '0' or os.getenv('USE_RKNN_DM', '').strip() == '0':
+    return False
   requested = os.getenv('DMONITORING_BACKEND', '').lower()
   if not requested and os.getenv('USE_RKNN_DM') == '1':
     requested = 'rknn'
@@ -48,6 +50,10 @@ class ModelInputWarper:
     self.device = device
     self.frame_buf_params = get_nv12_info(cam_w, cam_h)
     self._blob_cache: dict[int, Tensor] = {}
+    # Mali cannot sample the camera mapping in place; from_blob yields an empty warp.
+    self._frame_dev: Tensor | None = None
+    self._frame_np: np.ndarray | None = None
+    self._frame_host = None
     self.warp_inputs_np = {'transform': np.zeros((3, 3), dtype=np.float32)}
     self.warp_inputs = {k: Tensor(v, device='NPY') for k, v in self.warp_inputs_np.items()}
     warp_path = MODELS_DIR / f'dm_warp_{cam_w}x{cam_h}_tinygrad.pkl'
@@ -55,12 +61,23 @@ class ModelInputWarper:
       self.image_warp = pickle.load(f)['run']
 
   def run(self, buf: VisionBuf, transform: np.ndarray) -> Tensor:
-    ptr = np.frombuffer(buf.data, dtype=np.uint8).ctypes.data
-    # VIPC owns a ring of camera buffers; retain one Tensor wrapper per address.
-    if ptr not in self._blob_cache:
-      self._blob_cache[ptr] = Tensor.from_blob(ptr, (self.frame_buf_params[3],), dtype='uint8', device=self.device)
+    if self.device == 'CL':
+      if self._frame_dev is None:
+        self._frame_np = np.zeros(self.frame_buf_params[3], dtype=np.uint8)
+        self._frame_host = Tensor(self._frame_np, device='NPY')._buffer()
+        self._frame_dev = Tensor.empty(self.frame_buf_params[3], dtype='uint8', device=self.device).realize()
+      assert self._frame_np is not None and self._frame_host is not None and self._frame_dev is not None
+      np.copyto(self._frame_np, np.frombuffer(buf.data, dtype=np.uint8, count=self.frame_buf_params[3]))
+      self._frame_dev._buffer().copy_from(self._frame_host)
+      input_frame = self._frame_dev
+    else:
+      ptr = np.frombuffer(buf.data, dtype=np.uint8).ctypes.data
+      # VIPC owns a ring of camera buffers; retain one Tensor wrapper per address.
+      if ptr not in self._blob_cache:
+        self._blob_cache[ptr] = Tensor.from_blob(ptr, (self.frame_buf_params[3],), dtype='uint8', device=self.device)
+      input_frame = self._blob_cache[ptr]
     self.warp_inputs_np['transform'][:] = transform
-    return self.image_warp(input_frame=self._blob_cache[ptr], M_inv=self.warp_inputs['transform'])
+    return self.image_warp(input_frame=input_frame, M_inv=self.warp_inputs['transform'])
 
 
 class ModelState:

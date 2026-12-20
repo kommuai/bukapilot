@@ -1,6 +1,6 @@
 import time
 
-from cereal import log
+from openpilot.cereal import log
 from openpilot.system.sensord.sensors.i2c_sensor import Sensor
 
 ICM42670_I2C_ADDRESS = 0x68
@@ -27,8 +27,6 @@ class ICM42670_Temp(Sensor):
     temp = self.parse_16bit(buf[1], buf[0]) / 128.0 + 25.0
     event = log.SensorEventData.new_message()
     event.timestamp = ts
-    event.version = 1
-    event.type = 4
     event.source = self.source
     event.temperature = temp
     return event

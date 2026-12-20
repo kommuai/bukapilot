@@ -23,6 +23,16 @@ tinygrad_files = ["#"+x for x in glob.glob(env.Dir("#tinygrad_repo").relpath + "
                   if 'pycache' not in x and os.path.isfile(os.path.join(tinygrad_root, x))]
 
 camera_configs = [(c.width, c.height) for c in (_ar_ox_fisheye, _os_fisheye)]
+if device == 'KA2':
+  # Live OX03C10 frames are 1920x1200 packed NV12, not the 1928x1208 comma sensor size.
+  camera_configs = [(1920, 1200), *camera_configs]
+
+def nv12_warp_frame(cam_w, cam_h):
+  if device == 'KA2':
+    stride, y_height, uv_height = cam_w, cam_h, cam_h // 2
+    return stride, y_height, uv_height, stride * (y_height + uv_height)
+  stride, y_height, uv_height, _ = get_nv12_info(cam_w, cam_h)
+  return stride, y_height, uv_height, stride * (y_height + uv_height)
 
 if device == 'KA2':
   # Keep Tinygrad as a selectable KA2 backend alongside the Rockchip RKNN adapter.
@@ -83,9 +93,9 @@ if not ka2_skip_tinygrad and driving_onnx_ok and dm_onnx_ok:
   model_w, model_h = MEDMODEL_INPUT_SIZE
   for cam_w, cam_h in camera_configs:
     warp_pkl_path = File(f"models/driving_warp_{cam_w}x{cam_h}_tinygrad.pkl").abspath
-    stride, y_height, uv_height, _ = get_nv12_info(cam_w, cam_h)
+    stride, y_height, uv_height, frame_size = nv12_warp_frame(cam_w, cam_h)
     cmd = (f'{tg_flags} {mac_brew_string} {taskset}python3 "{compiler}/compile_warp.py" '
-           f'--frame {cam_w},{cam_h},{stride},{y_height},{uv_height},{stride * (y_height + uv_height)} '
+           f'--frame {cam_w},{cam_h},{stride},{y_height},{uv_height},{frame_size} '
            f'--warp-to {model_w}x{model_h} --layout yuv420 --frames 2 '
            f'--output {warp_pkl_path}')
     lenv.Command(warp_pkl_path, tinygrad_files + warp_deps + [Value(cmd)], cmd)
@@ -93,7 +103,10 @@ if not ka2_skip_tinygrad and driving_onnx_ok and dm_onnx_ok:
   dm_w, dm_h = DM_INPUT_SIZE
   for cam_w, cam_h in camera_configs:
     dm_pkl_path = File(f"models/dm_warp_{cam_w}x{cam_h}_tinygrad.pkl").abspath
-    stride, y_height, uv_height, frame_size = get_nv12_info(cam_w, cam_h)
+    if device == 'KA2':
+      stride, y_height, uv_height, frame_size = nv12_warp_frame(cam_w, cam_h)
+    else:
+      stride, y_height, uv_height, frame_size = get_nv12_info(cam_w, cam_h)
     cmd = (f'{tg_flags} {mac_brew_string} python3 "{compiler}/compile_warp.py" '
            f'--frame {cam_w},{cam_h},{stride},{y_height},{uv_height},{frame_size} --warp-to {dm_w}x{dm_h} '
            f'--layout luma --border-fill 16 --transform-device NPY --output {dm_pkl_path}')

@@ -1,7 +1,7 @@
 import math
 import time
 
-from cereal import log
+from openpilot.cereal import log
 from openpilot.system.sensord.sensors.i2c_sensor import Sensor
 
 # I2C address and chip ID
@@ -54,13 +54,9 @@ class ICM42670_Accel(Sensor):
     zr = ROT_SIN * x_raw + ROT_COS * z_raw
     event = log.SensorEventData.new_message()
     event.timestamp = ts
-    event.version = 1
-    event.sensor = 1
-    event.type = 1
     event.source = self.source
     a = event.init("acceleration")
     a.v = [xr, y_raw, zr]
-    a.status = 1
     return event
 
   def shutdown(self) -> None:

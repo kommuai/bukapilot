@@ -1,6 +1,6 @@
 import time
 
-from cereal import log
+from openpilot.cereal import log
 from openpilot.system.sensord.sensors.i2c_sensor import Sensor
 
 LIS2MDL_I2C_ADDRESS = 0x1E
@@ -38,13 +38,9 @@ class LIS2MDL_Magn(Sensor):
     z = -self.parse_16bit(buf[5], buf[4]) * SCALE_UT_PER_LSB
     event = log.SensorEventData.new_message()
     event.timestamp = ts
-    event.version = 1
-    event.sensor = 3
-    event.type = 14
     event.source = self.source
     m = event.init("magneticUncalibrated")
     m.v = [x, y, z]
-    m.status = 1
     return event
 
   def shutdown(self) -> None:

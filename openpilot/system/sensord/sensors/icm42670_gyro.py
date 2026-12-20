@@ -2,7 +2,7 @@ import math
 import time
 from statistics import fmean, pstdev
 
-from cereal import log
+from openpilot.cereal import log
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.sensord.sensors.i2c_sensor import Sensor
 
@@ -103,13 +103,9 @@ class ICM42670_Gyro(Sensor):
 
     event = log.SensorEventData.new_message()
     event.timestamp = ts
-    event.version = 1
-    event.sensor = 5
-    event.type = 16
     event.source = self.source
     g = event.init("gyroUncalibrated")
     g.v = [gx, gy_raw, gz]
-    g.status = 1
     return event
 
   def shutdown(self) -> None:
