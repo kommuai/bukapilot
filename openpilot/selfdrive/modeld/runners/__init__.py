@@ -1,10 +1,10 @@
 import os
-from openpilot.system.hardware import TICI, KA2
-from openpilot.selfdrive.modeld.runners.runmodel_pyx import RunModel, Runtime
+from openpilot.common.hardware import COMMA_HARDWARE, KA2
+from selfdrive.modeld.runners.runmodel_pyx import RunModel, Runtime
 assert Runtime
 
-USE_THNEED = int(os.getenv('USE_THNEED', str(int(TICI) | int(KA2))))
-USE_SNPE = int(os.getenv('USE_SNPE', str(int(TICI))))
+USE_THNEED = int(os.getenv('USE_THNEED', str(int(COMMA_HARDWARE) | int(KA2))))
+USE_SNPE = int(os.getenv('USE_SNPE', str(int(COMMA_HARDWARE))))
 
 class ModelRunner(RunModel):
   THNEED = 'THNEED'

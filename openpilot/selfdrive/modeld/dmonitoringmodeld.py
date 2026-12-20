@@ -128,7 +128,7 @@ class ModelStateRKNN:
     self._rknn_cpp = None
     self._rknn = None
     try:
-      from openpilot.selfdrive.modeld.runners.dmonitoring_rknnmodel_pyx import DMonitoringRKNNRunnerCpp
+      from selfdrive.modeld.runners.dmonitoring_rknnmodel_pyx import DMonitoringRKNNRunnerCpp
       self._rknn_cpp = DMonitoringRKNNRunnerCpp(str(DMONITORING_RKNN_PATH), self.output_size)
       cloudlog.warning("dmonitoringmodeld RKNN: using C++ runner (NPU cores 0+1)")
     except (ImportError, ModuleNotFoundError) as e:

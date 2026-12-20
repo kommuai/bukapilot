@@ -8,8 +8,9 @@ import subprocess
 import threading
 import time
 
-from cereal import messaging
-from msgq.visionipc import VisionIpcServer, VisionStreamType
+from openpilot.cereal import messaging
+from msgq.visionipc import VisionIpcServer
+from openpilot.cereal.visionipc import VisionStreamType
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
