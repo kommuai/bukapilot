@@ -35,7 +35,7 @@ def _get_features_param() -> str:
 
 def _put_features_param(value: str) -> None:
   """Puts the feature parameter value."""
-  _get_params().put_nonblocking("FeaturesPackage", value)
+  _get_params().put("FeaturesPackage", value, block=False)
 
 class Features:
   def set_features(self, feature_string: str) -> None:

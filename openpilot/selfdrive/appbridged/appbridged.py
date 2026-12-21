@@ -291,8 +291,10 @@ def safe_put_all(settings_to_put, is_bool=False):
   """Safely store multiple parameters."""
   for param_key, value in settings_to_put.items():
     try:
-      (params.put_bool_nonblocking if is_bool else params.put_nonblocking)(
-        param_key, value if is_bool else str(value).strip())
+      if is_bool:
+        params.put_bool(param_key, value, block=False)
+      else:
+        params.put(param_key, str(value).strip(), block=False)
     except Exception as e:
       cloudlog.error(f"Error putting {param_key}: {e}")
 
@@ -305,11 +307,11 @@ def reset_calibration(state):
     params.remove("LiveParameters")
     params.remove("LiveParametersV2")
     params.remove("LiveDelay")
-    params.put_bool_nonblocking("OnroadCycleRequested", True)
+    params.put_bool("OnroadCycleRequested", True, block=False)
 
 def do_reboot(state):
   if state == log.SelfdriveState.OpenpilotState.disabled:
-    params.put_bool_nonblocking("DoReboot", True)
+    params.put_bool("DoReboot", True, block=False)
 
 
 def update_dict_from_sm(target_dict, sm_subset, keys):
@@ -2370,7 +2372,7 @@ class AppBridge:
         match['bearing'] = float(bearing)
       if type(speed := settings.get('speedMps')) in (int, float) and math.isfinite(speed) and speed >= 0:
         match['speedMps'] = float(speed)
-      params.put_nonblocking('NavRoadMatch', json.dumps(match, separators=(',', ':')))
+      params.put('NavRoadMatch', json.dumps(match, separators=(',', ':')), block=False)
     except (TypeError, ValueError, OverflowError):
       return
 
@@ -2421,8 +2423,8 @@ class AppBridge:
         case 'reboot':
           do_reboot(state)
         case 'tncAccepted':
-          params.put_nonblocking("HasAcceptedTerms", terms_version)
-          params.put_nonblocking("CompletedTrainingVersion", training_version)
+          params.put("HasAcceptedTerms", terms_version, block=False)
+          params.put("CompletedTrainingVersion", training_version, block=False)
         case 'changeTargetBranch':
           if targetBranch := settings.get('targetBranch'):
             threading.Thread(target=change_branch_and_update, args=(targetBranch,)).start()
@@ -2436,8 +2438,8 @@ class AppBridge:
               send_update_signal("fetch")
         case 'ssh':
           if username := settings.get('username'):
-            params.put_nonblocking("GithubUsername", username)
-            params.put_nonblocking("GithubSshKeys", settings.get('keys'))
+            params.put("GithubUsername", username, block=False)
+            params.put("GithubSshKeys", settings.get('keys'), block=False)
         case 'wifi':
           if ssid := settings.get('ssid'):
             match settings.get('action'):
