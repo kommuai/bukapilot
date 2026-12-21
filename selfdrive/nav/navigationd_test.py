@@ -2,7 +2,9 @@ import unittest
 
 from openpilot.selfdrive.nav.navigationd_policy import (
   has_persistent_nav_stops, route_failure_retry_ready,
-  same_route_reroute_blocked, nav_location_sources_match,
+  same_route_reroute_blocked, nav_location_sources_match, should_wait_for_gps,
+  should_hold_stopped_position, safe_nav_log_value, make_nav_route_failure,
+  parse_nav_route_failure,
 )
 
 
@@ -27,6 +29,7 @@ def stop(stop_id='stop-a'):
 
 class NavigationRecoveryTest(unittest.TestCase):
   def test_route_source_must_match_and_be_supported(self):
+    self.assertTrue(nav_location_sources_match('device', 'device'))
     self.assertTrue(nav_location_sources_match('phone', 'phone'))
     self.assertTrue(nav_location_sources_match('combined', 'combined'))
     self.assertFalse(nav_location_sources_match('device', 'phone'))
@@ -38,6 +41,53 @@ class NavigationRecoveryTest(unittest.TestCase):
 
     self.assertTrue(has_persistent_nav_stops(params))
     self.assertFalse(has_persistent_nav_stops(Params({'NavStopList': '[]'})))
+
+  def test_stopped_position_hold_requires_live_stopped_vehicle_and_known_last_source(self):
+    self.assertTrue(should_hold_stopped_position('phone', 'phone', True, True, True, 0.0))
+    self.assertTrue(should_hold_stopped_position('device', 'device', True, True, True, 0.2))
+    self.assertTrue(should_hold_stopped_position('none', 'phone', True, True, True, 0.0))
+    self.assertTrue(should_hold_stopped_position('none', 'device', True, True, True, 0.2))
+    self.assertFalse(should_hold_stopped_position('none', 'none', True, True, True, 0.0))
+    self.assertFalse(should_hold_stopped_position('device', 'phone', True, True, True, 0.0))
+    self.assertFalse(should_hold_stopped_position('phone', 'phone', True, True, True, 0.5))
+    self.assertFalse(should_hold_stopped_position('none', 'phone', True, True, True, 0.5))
+    self.assertFalse(should_hold_stopped_position('phone', 'phone', True, True, False, 0.0))
+    self.assertFalse(should_hold_stopped_position('none', 'phone', True, True, False, 0.0))
+    self.assertFalse(should_hold_stopped_position('none', 'phone', False, True, True, 0.0))
+
+
+  def test_navigation_log_values_escape_line_breaks_and_are_bounded(self):
+    self.assertEqual(
+      safe_nav_log_value('fallback\r\nforged=value'),
+      r'fallback\u000d\u000aforged=value',
+    )
+    self.assertEqual(len(safe_nav_log_value('x' * 200)), 160)
+
+  def test_route_failure_payload_preserves_details_and_sanitises_boundaries(self):
+    failure = make_nav_route_failure(
+      'request-1', 'route_request_timeout', 'device', 'app_response_wait',
+      'Mapbox request failed\r\naccess_token=sk.secret pk.public',
+    )
+    self.assertEqual(failure['code'], 'route_request_timeout')
+    self.assertEqual(failure['source'], 'device')
+    self.assertEqual(failure['stage'], 'app_response_wait')
+    self.assertNotIn('sk.secret', failure['detail'])
+    self.assertNotIn('pk.public', failure['detail'])
+    self.assertNotIn('\r', failure['detail'])
+    self.assertLessEqual(len(failure['detail']), 240)
+    self.assertEqual(parse_nav_route_failure('not-json')['code'], 'failure_payload_invalid')
+    self.assertEqual(parse_nav_route_failure('[]')['code'], 'failure_payload_invalid')
+    missing_detail = parse_nav_route_failure('{"requestId":"request-2"}')
+    self.assertEqual(missing_detail['code'], 'failure_detail_missing')
+    self.assertIn('did not include detail', missing_detail['detail'])
+    legacy = parse_nav_route_failure('{"requestId":"request-3","reason":"timeout"}')
+    self.assertEqual(legacy['code'], 'timeout')
+    self.assertEqual(legacy['detail'], 'timeout')
+
+  def test_pending_route_request_does_not_show_waiting_for_gps_during_fix_gap(self):
+    self.assertFalse(should_wait_for_gps(False, True))
+    self.assertTrue(should_wait_for_gps(False, False))
+    self.assertFalse(should_wait_for_gps(True, False))
 
   def test_route_failure_retries_after_cooldown(self):
     self.assertFalse(route_failure_retry_ready(129.0, 130.0, 3))

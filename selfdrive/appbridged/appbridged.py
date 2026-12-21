@@ -25,7 +25,9 @@ from openpilot.selfdrive.nav.destination_store import (
 )
 from openpilot.selfdrive.selfdrived.events import ET
 from openpilot.selfdrive.appbridged.nav_route_transfer import NavRouteTransfer, ROUTE_TRANSFER_IDLE_TIMEOUT_SECONDS
-from openpilot.selfdrive.nav.navigationd_policy import nav_location_sources_match
+from openpilot.selfdrive.nav.navigationd_policy import (
+  make_nav_route_failure, nav_location_sources_match, parse_nav_route_failure, safe_nav_log_value,
+)
 import json
 from openpilot.system.hardware import HARDWARE
 from opendbc.car.car_helpers import supported_cars
@@ -68,7 +70,7 @@ def _nav_json_param(key: str, default):
 def _nav_location_source_mode() -> str:
   if isinstance(source := params.get('NavLocationSource') or b'device', bytes):
     source = source.decode('utf-8', errors='replace')
-  return source if source in ('device', 'phone', 'combined') else 'device'
+  return source if source in ('none', 'device', 'phone', 'combined') else 'device'
 
 
 def _nav_distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -104,8 +106,7 @@ NAV_BLE_DIAG_MIN_INTERVAL_SEC = 1.0
 NAV_BLE_DIAG_MAX_AGE_SEC = 310.0
 NAV_BLE_DIAG_MAPBOX_TIMEOUT_SEC = 30.0
 NAV_BACKGROUND_SYNC_INTERVAL_SEC = 1.0
-NAV_PROTOCOL_VERSION = 2
-NAV_ROUTE_TRANSFER_VERSION = 2
+NAV_PROTOCOL_VERSION = 3
 NAV_ROUTE_SELECTION_MAX_BYTES = 1024 * 1024
 NAV_ROUTE_SELECTION_MAX_PARTS = 255
 NAV_ROUTE_SELECTION_MAX_CANDIDATES = 16
@@ -319,6 +320,18 @@ def quantize(o):
     return None if math.isnan(o) else round(o, 3)
   return o
 
+def _normalise_nav_timestamp(value):
+  # msgpack-lite encodes JavaScript millisecond timestamps as float64; accept
+  # only finite, positive whole milliseconds that JS can represent exactly.
+  if type(value) not in (int, float) or value <= 0:
+    return None
+  if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+    return None
+  if value > 9007199254740991:
+    return None
+  return int(value)
+
+
 class AppBridge:
   """Handles visualisation and settings BLE streams."""
   def __init__(self, sm=None):
@@ -389,6 +402,8 @@ class AppBridge:
     self.hw_helper = HardwareHelper()
     self.video_handler = VideoProtocolHandler(self.ble, self.hw_helper)
     self._nav_sync_error = ''
+    self._nav_road_match_log_key = ''
+    self._nav_road_match_log_at = 0.0
     self._nav_route_transfer = NavRouteTransfer()
     self._nav_route_select_transfer = NavRouteTransfer()
     self._nav_route_select_transfer_context = None
@@ -592,7 +607,6 @@ class AppBridge:
     """Send the canonical navigation snapshot on every navigation channel."""
     try:
       out['navProtocolVersion'] = NAV_PROTOCOL_VERSION
-      out['navRouteTransferVersion'] = NAV_ROUTE_TRANSFER_VERSION
       if self.sm.valid.get('gpsLocation'):
         g = self.sm['gpsLocation']
         out['lastNavPosition'] = {
@@ -609,6 +623,7 @@ class AppBridge:
         out['hasRoute'] = safe_get('NavHasRoute', True)
         out['rerouteNeeded'] = safe_get('NavRerouteNeeded', True)
         out['navStatus'] = params.get(NAV_STATUS_KEY) or ''
+        out['navRouteFailure'] = parse_nav_route_failure(params.get(NAV_ROUTE_FAILURE_KEY))
         candidate_context = _nav_json_param('NavRouteCandidateContext', None)
         installed_route_id = str(params.get('NavRouteInstalledRouteId') or '')
         if (out['hasRoute'] is True and out['navStatus'] == 'route_active'
@@ -637,7 +652,6 @@ class AppBridge:
           out['navRouteRequest'] = request
         else:
           out['navRouteRequest'] = None
-      out['navCapable'] = True
       if control := self._nav_control_snapshot():
         out['navControl'] = control
         log_key = json.dumps(control, sort_keys=True, separators=(',', ':'))
@@ -654,13 +668,13 @@ class AppBridge:
       return False
 
   def _nav_ble_status(self, out: dict, is_offroad: bool | None) -> bool:
-    if is_offroad is not None:
-      out['isOffroad'] = is_offroad
+    # Include car state with every authoritative navigation snapshot so the app
+    # cannot retain a stale offroad flag after navigation returns onroad.
+    out['isOffroad'] = params.get_bool('IsOffroad') if is_offroad is None else is_offroad
     destination_value = params.get('NavDestination')
     destination = parse_destination_json(destination_value)
     if not self._nav_ble_sync(out, destination):
       return False
-    out['navActive'] = bool(destination_value) or out['hasRoute']
     try:
       clear_reason = params.get('NavDestinationWaypoints')
       if isinstance(clear_reason, bytes):
@@ -678,7 +692,7 @@ class AppBridge:
       return
     nav['IsMetric'] = is_metric
     if not force and not (
-      nav.get('navActive') or nav.get('navStopList') or nav.get('navRouteRequest')
+      nav.get('navDestination') or nav.get('hasRoute') or nav.get('navStopList') or nav.get('navRouteRequest')
     ):
       return
     nav['isOffroad'] = params.get_bool('IsOffroad')
@@ -1010,33 +1024,37 @@ class AppBridge:
 
       raw_payload = settings.get('routePayloadUtf8')
       if raw_payload is None:
-        self._nav_route_transfer.clear()
-        params.remove(NAV_ROUTE_REQUEST_KEY)
-        params.put(NAV_ROUTE_FAILURE_KEY, json.dumps({
-          'requestId': request_id,
-          'reason': str(settings.get('error') or 'route_unavailable')[:120],
-        }))
-        if not params.get_bool('NavHasRoute'):
-          params.put(NAV_STATUS_KEY, 'route_unavailable')
-        cloudlog.warning(f'appbridged navRouteResponse unavailable request={request_id}')
+        error_detail = settings.get('failureDetail') or settings.get('error')
+        failure = make_nav_route_failure(
+          request_id, settings.get('failureCode') or 'route_response_without_payload',
+          settings.get('failureSource') or 'app', settings.get('failureStage') or 'route_response',
+          error_detail or 'App route response contained neither route data nor an error detail',
+          settings.get('error') or '',
+        )
+        self._fail_nav_route_response_locked(
+          request_id, failure['code'], failure['detail'], failure['source'], failure['stage'],
+        )
         return
       candidate_set_id = settings.get('candidateSetId')
       active_route_id = settings.get('activeRouteId')
       candidate_routes = settings.get('candidateRoutes')
       if not _nav_validate_candidate_manifest(candidate_set_id, active_route_id, candidate_routes):
-        cloudlog.warning(f'appbridged navRouteResponse invalid request={request_id} reason=invalid_manifest')
+        detail = (f'Route candidate manifest failed validation: candidate_set_present={int(bool(candidate_set_id))} '
+                  f'active_route_present={int(bool(active_route_id))} candidate_count={len(candidate_routes) if isinstance(candidate_routes, list) else -1}')
+        self._fail_nav_route_response_locked(request_id, 'route_manifest_invalid', detail, 'device', 'manifest_validation')
         return
       primary = next((entry for entry in candidate_routes if entry['routeId'] == active_route_id), None)
       try:
         route_str, route_data = _nav_parse_route_payload(raw_payload, active_route_id, primary['payloadSha256'], primary['payloadBytes'])
       except (TypeError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as e:
-        cloudlog.warning(
-          f'appbridged navRouteResponse invalid request={request_id} bytes={len(raw_payload) if isinstance(raw_payload, bytes) else 0} '
-          f'error={type(e).__name__}'
-        )
+        detail = (f'Route payload parse failed: {type(e).__name__}; '
+                  f'payload_bytes={len(raw_payload) if isinstance(raw_payload, bytes) else 0}')
+        self._fail_nav_route_response_locked(request_id, 'route_payload_invalid', detail, 'device', 'route_payload_parse')
         return
       if route_data.get('totalDistance', 0) <= 0 or route_data.get('totalDuration', 0) <= 0:
-        cloudlog.warning(f'appbridged navRouteResponse invalid request={request_id} reason=invalid_metrics')
+        detail = (f'Route metrics were not positive: distance={route_data.get("totalDistance", 0)} '
+                  f'duration={route_data.get("totalDuration", 0)}')
+        self._fail_nav_route_response_locked(request_id, 'route_metrics_invalid', detail, 'device', 'route_validation')
         return
       candidate_context = {
         'candidateSetId': candidate_set_id,
@@ -1244,19 +1262,34 @@ class AppBridge:
       )
     )
 
-  def _fail_nav_route_transfer_locked(self, request_id: str, transfer_id: str, reason: str) -> None:
-    self._nav_route_transfer.clear(transfer_id or None)
+  def _fail_nav_route_response_locked(self, request_id: str, code: str, detail: str,
+                                      source: str, stage: str) -> bool:
     request = _nav_json_param(NAV_ROUTE_REQUEST_KEY, None)
     if not isinstance(request, dict) or request.get('requestId') != request_id:
-      return
+      cloudlog.warning(
+        f'appbridged navRouteResponse failure_stale request={request_id or "none"} '
+        f'expected={request.get("requestId") if isinstance(request, dict) else "none"} code={code}'
+      )
+      return False
     had_active_route = params.get_bool('NavHasRoute')
     params.remove(NAV_ROUTE_REQUEST_KEY)
-    params.put(NAV_ROUTE_FAILURE_KEY, json.dumps({
-      'requestId': request_id, 'reason': str(reason or 'transfer_failed')[:80],
-    }, separators=(',', ':')))
+    failure = make_nav_route_failure(request_id, code, source, stage, detail)
+    params.put(NAV_ROUTE_FAILURE_KEY, json.dumps(failure, separators=(',', ':')))
     if not had_active_route:
       params.put_bool('NavRerouteNeeded', bool(read_stop_list(params)))
       params.put(NAV_STATUS_KEY, 'route_unavailable')
+    cloudlog.warning(
+      f'appbridged navRouteResponse failed request={request_id} code={failure["code"]} '
+      f'source={failure["source"]} stage={failure["stage"]} detail={failure["detail"]}'
+    )
+    return True
+
+  def _fail_nav_route_transfer_locked(self, request_id: str, transfer_id: str, reason: str) -> None:
+    self._nav_route_transfer.clear(transfer_id or None)
+    self._fail_nav_route_response_locked(
+      request_id, 'route_transfer_failed', reason or 'Route transfer handler received an empty reason',
+      'device', 'ble_route_transfer',
+    )
 
   def _apply_nav_route_response_start(self, settings: dict, is_offroad: bool) -> None:
     request_id = str(settings.get('requestId') or '')
@@ -2311,58 +2344,153 @@ class AppBridge:
     )
 
 
+  def _log_nav_road_match(self, event: str, source: str, reason: str = '', confidence=None, **details) -> None:
+    now = monotonic()
+    event_text = safe_nav_log_value(event)
+    source_text = safe_nav_log_value(source or 'unknown')
+    reason_text = safe_nav_log_value(reason)
+    key = f"{event_text}:{source_text}:{reason_text}"
+    if key == self._nav_road_match_log_key and now - self._nav_road_match_log_at < 15.0:
+      return
+    self._nav_road_match_log_key = key
+    self._nav_road_match_log_at = now
+    confidence_text = f' confidence={float(confidence):.2f}' if confidence is not None else ''
+    details_text = ' ' + ' '.join(
+      f'{name}={safe_nav_log_value(value)}' for name, value in details.items() if value is not None
+    ) if details else ''
+    cloudlog.warning(
+      f"appbridged nav_road_match {event_text} source={source_text}"
+      f"{f' reason={reason_text}' if reason_text else ''}{confidence_text}{details_text}"
+    )
+
   def _apply_nav_road_match(self, settings: dict) -> None:
+    source_mode = settings.get('sourceMode') if isinstance(settings, dict) else None
+    source = source_mode if isinstance(source_mode, str) else 'unknown'
     try:
-      timestamp = settings.get('sourceTimestamp')
-      mapbox_timestamp = settings.get('mapboxMatchedAt')
-      source_mode = settings.get('sourceMode')
+      match_type = settings.get('matchType', 'mapbox')
+      timestamp = _normalise_nav_timestamp(settings.get('sourceTimestamp'))
+      mapbox_timestamp = _normalise_nav_timestamp(settings.get('mapboxMatchedAt'))
       latitude = settings.get('latitude')
       longitude = settings.get('longitude')
       confidence = settings.get('confidence')
-      stationary_hold = settings.get('stationaryHold')
-      if (type(timestamp) is not int or timestamp <= 0
-          or type(mapbox_timestamp) is not int or not 0 < mapbox_timestamp <= timestamp
-          or source_mode not in ('device', 'phone', 'combined')
-          or type(stationary_hold) is not bool
-          or any(type(value) not in (int, float) or not math.isfinite(value)
-                 for value in (latitude, longitude, confidence))
-          or abs(latitude) > 90 or abs(longitude) > 180
-          or not 0.8 <= confidence <= 1.0):
+      stationary_hold = settings.get('stationaryHold', False if match_type == 'raw_gps' else None)
+      log_timestamp = timestamp
+      log_mapbox_timestamp = mapbox_timestamp
+      log_confidence = float(confidence) if type(confidence) in (int, float) and math.isfinite(confidence) else None
+
+      def reject(reason: str, **details) -> None:
+        self._log_nav_road_match(
+          'rejected', source, reason, confidence=log_confidence,
+          source_timestamp=log_timestamp, mapbox_timestamp=log_mapbox_timestamp, **details,
+        )
+
+      if match_type not in ('mapbox', 'raw_gps'):
+        reject('unsupported_match_type', match_type=match_type)
+        return
+      if timestamp is None:
+        reject('invalid_timestamps')
+        return
+      if match_type == 'mapbox' and mapbox_timestamp is None:
+        reject('invalid_timestamps')
+        return
+      if match_type == 'mapbox' and not 0 < mapbox_timestamp <= timestamp:
+        reject('invalid_mapbox_timestamp')
+        return
+      if source_mode not in ('device', 'phone', 'combined'):
+        reject('unsupported_source')
+        return
+      if type(stationary_hold) is not bool:
+        reject('invalid_stationary_flag')
+        return
+      if any(type(value) not in (int, float) or not math.isfinite(value) for value in (latitude, longitude)):
+        reject('invalid_match_fields')
+        return
+      if match_type == 'mapbox' and (type(confidence) not in (int, float) or not math.isfinite(confidence)):
+        reject('invalid_match_fields')
+        return
+      if abs(latitude) > 90 or abs(longitude) > 180:
+        reject('invalid_coordinates')
+        return
+      if match_type == 'mapbox' and not 0.8 <= confidence <= 1.0:
+        reject('low_confidence')
         return
       current_source = _nav_location_source_mode()
       if current_source != source_mode:
+        reject('source_mismatch', current_source=current_source)
         return
-      if (isinstance(previous := _nav_json_param('NavRoadMatch', {}), dict)
-          and previous.get('sourceMode') == source_mode
-          and type(previous_timestamp := previous.get('sourceTimestamp', 0)) is int
-          and timestamp <= previous_timestamp):
+      previous = _nav_json_param('NavRoadMatch', {})
+      previous_timestamp = previous.get('sourceTimestamp', 0) if isinstance(previous, dict) else 0
+      # Equal timestamps are only heartbeats when the source, match and position are unchanged.
+      stationary_heartbeat = bool(
+        isinstance(previous, dict)
+        and type(previous_timestamp) is int and timestamp == previous_timestamp
+        and stationary_hold
+        and previous.get('matchType') == match_type
+        and previous.get('sourceMode') == source_mode
+        and (match_type != 'mapbox' or previous.get('mapboxMatchedAt') == mapbox_timestamp)
+        and all(type(previous.get(key)) in (int, float) and math.isfinite(previous[key])
+                for key in ('latitude', 'longitude'))
+        and _nav_distance_m(latitude, longitude, previous['latitude'], previous['longitude']) <= 0.1
+      )
+      if (isinstance(previous, dict) and previous.get('sourceMode') == source_mode
+          and type(previous_timestamp) is int and timestamp <= previous_timestamp
+          and not stationary_heartbeat):
+        reject('non_increasing_timestamp', previous_timestamp=previous_timestamp)
         return
-      if stationary_hold and previous and (
-          not isinstance(previous, dict) or previous.get('sourceMode') != source_mode
-          or previous.get('mapboxMatchedAt') != mapbox_timestamp
-          or not all(type(previous.get(key)) in (int, float) for key in ('latitude', 'longitude'))
-          or _nav_distance_m(latitude, longitude, previous['latitude'], previous['longitude']) > 0.1
-      ):
+      if (match_type == 'mapbox' and stationary_hold and isinstance(previous, dict)
+          and previous.get('sourceMode') == source_mode and (
+            previous.get('matchType') != 'mapbox'
+            or previous.get('mapboxMatchedAt') != mapbox_timestamp
+            or not all(type(previous.get(key)) in (int, float) for key in ('latitude', 'longitude'))
+            or _nav_distance_m(latitude, longitude, previous['latitude'], previous['longitude']) > 0.1
+          )):
+        reject('stationary_hold_mismatch')
         return
       match = {
+        'matchType': match_type,
         'sourceTimestamp': timestamp,
         'receivedAtMonotonic': monotonic(),
-        'mapboxMatchedAt': mapbox_timestamp,
         'sourceMode': source_mode,
         'latitude': float(latitude), 'longitude': float(longitude),
-        'confidence': float(confidence),
         'stationaryHold': stationary_hold,
       }
+      if match_type == 'mapbox':
+        match['mapboxMatchedAt'] = mapbox_timestamp
+        match['confidence'] = float(confidence)
+      elif isinstance(fallback_reason := settings.get('fallbackReason'), str):
+        match['fallbackReason'] = fallback_reason[:80]
+      accuracy = settings.get('accuracyM')
+      if type(accuracy) in (int, float) and math.isfinite(accuracy) and 0 <= accuracy <= 5000:
+        match['accuracyM'] = float(accuracy)
       if type(bearing := settings.get('bearing')) in (int, float) and math.isfinite(bearing) and 0 <= bearing < 360:
-        match['bearing'] = float(bearing)
+        if match.get('accuracyM') is None or match['accuracyM'] <= 25:
+          match['bearing'] = float(bearing)
       if type(speed := settings.get('speedMps')) in (int, float) and math.isfinite(speed) and speed >= 0:
         match['speedMps'] = float(speed)
       params.put_nonblocking('NavRoadMatch', json.dumps(match, separators=(',', ':')))
-    except (TypeError, ValueError, OverflowError):
-      return
+      if stationary_heartbeat:
+        now = monotonic()
+        if now - getattr(self, '_last_nav_stationary_heartbeat_log_at', 0.0) >= 15.0:
+          self._last_nav_stationary_heartbeat_log_at = now
+          self._log_nav_road_match(
+            'stationary_heartbeat_refreshed', source, 'same_valid_stopped_match',
+            source_timestamp=timestamp, mapbox_timestamp=mapbox_timestamp,
+            stationary_hold=1, accuracy_m=match.get('accuracyM'),
+          )
+      else:
+        self._log_nav_road_match(
+          'fallback_queued' if match_type == 'raw_gps' else 'queued', source,
+          'raw_gps' if match_type == 'raw_gps' else '',
+          confidence=confidence if match_type == 'mapbox' else None,
+          source_timestamp=timestamp, mapbox_timestamp=mapbox_timestamp,
+          stationary_hold=int(stationary_hold), accuracy_m=match.get('accuracyM'),
+          fallback_reason=match.get('fallbackReason'),
+        )
+    except (TypeError, ValueError, OverflowError, AttributeError) as error:
+      self._log_nav_road_match('rejected', source, 'malformed_payload', error_type=type(error).__name__)
 
   def _apply_nav_location_source(self, settings: dict) -> None:
-    if (source := settings.get('sourceMode')) not in ('device', 'phone', 'combined'):
+    if (source := settings.get('sourceMode')) not in ('none', 'device', 'phone', 'combined'):
       return
     with nav_stop_list_lock():
       if source == _nav_location_source_mode():

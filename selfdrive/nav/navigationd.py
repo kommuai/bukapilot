@@ -20,11 +20,15 @@ from openpilot.selfdrive.nav.route_engine import Coordinate, NavigationRoute, Ro
 from openpilot.selfdrive.appbridged.nav_route_transfer import ROUTE_TRANSFER_IDLE_TIMEOUT_SECONDS
 from openpilot.selfdrive.nav.navigationd_policy import (
   NAV_STATIONARY_SPEED_MPS, ROUTE_FAILURE_RETRY_LIMIT, SAME_ROUTE_REROUTE_HOLD_SECONDS,
+  make_nav_route_failure, parse_nav_route_failure,
   nav_location_sources_match, route_failure_retry_ready, same_route_reroute_blocked,
+  should_hold_stopped_position, should_wait_for_gps, safe_nav_log_value,
 )
 
 NAVIGATIOND_HZ = 1
 REROUTE_TRIGGER_SECONDS = 2.0
+BEARING_REROUTE_TRIGGER_SECONDS = 5.0
+BEARING_REROUTE_MIN_SPEED_MPS = 5.0
 ARRIVAL_CLEAR_SECONDS = 3.0
 SKIP_ARRIVAL_GRACE_SECONDS = 12.0  # phone MAX_STOPS queue / skip-episode
 UNSURE_SUPPRESS_SECONDS = 3.0
@@ -81,6 +85,18 @@ def _validate_route_banner_instructions(banners):
 
 
 
+def _normalise_nav_timestamp(value):
+  # msgpack-lite encodes JavaScript millisecond timestamps as float64; accept
+  # only finite, positive whole milliseconds that JS can represent exactly.
+  if type(value) not in (int, float) or not isfinite(value) or value <= 0:
+    return None
+  if isinstance(value, float) and not value.is_integer():
+    return None
+  if value > 9007199254740991:
+    return None
+  return int(value)
+
+
 class Navigationd:
   def __init__(self):
     self.params = Params()
@@ -112,6 +128,8 @@ class Navigationd:
     self._last_gps_timestamp_ms = 0
     self._last_source_mode = 'device'
     self._last_match_mapbox_timestamp = 0
+    self._nav_match_log_key = ''
+    self._nav_match_log_at = 0.0
     self._last_speed_mps = 0.0
     self._last_bearing: float | None = None
     self._gps_was_valid = False
@@ -268,42 +286,6 @@ class Navigationd:
     if self.params.get_bool('IsOffroad'):
       self._set_nav_status('paused_offroad')
       return
-    if not location_valid or self._last_position is None:
-      self._set_nav_status('waiting_for_gps')
-      return
-    if reason == 'reroute' and now < self._reroute_request_not_before:
-      self._set_nav_status('route_active')
-      return
-    failure_raw = self.params.get(NAV_ROUTE_FAILURE_KEY) or ''
-    if isinstance(failure_raw, bytes): failure_raw = failure_raw.decode('utf-8', errors='replace')
-    if failure_raw:
-      try:
-        failure = json.loads(failure_raw)
-      except (TypeError, ValueError, json.JSONDecodeError):
-        failure = None
-      failed_id = str(failure.get('requestId') or '') if isinstance(failure, dict) else ''
-      if failed_id and failed_id != self._last_failed_request_id:
-        self._last_failed_request_id = failed_id
-        self._route_request_failures += 1
-        self._route_request_cooldown_until = now + ROUTE_REQUEST_COOLDOWN_SECONDS
-        cloudlog.warning(
-          f"navigationd route_request failure request={failed_id} "
-          f"attempt={self._route_request_failures} reason={failure.get('reason', '') if isinstance(failure, dict) else 'invalid'}"
-        )
-    if self._route_request_failures >= ROUTE_FAILURE_RETRY_LIMIT:
-      if not route_failure_retry_ready(
-        now, self._route_request_cooldown_until, self._route_request_failures,
-      ):
-        self._set_nav_status('route_unavailable')
-        return
-      cloudlog.warning(
-        f"navigationd route_request retry_after_cooldown "
-        f"attempt={self._route_request_failures}"
-      )
-      self._route_request_failures = 0
-      self._last_failed_request_id = ''
-      self._route_request_cooldown_until = 0.0
-      self.params.remove(NAV_ROUTE_FAILURE_KEY)
     raw = self.params.get(NAV_ROUTE_REQUEST_KEY) or ''
     if isinstance(raw, bytes): raw = raw.decode('utf-8', errors='replace')
     if raw:
@@ -354,9 +336,16 @@ class Navigationd:
         if request_id != self._last_failed_request_id:
           self._route_request_failures += 1
           self._last_failed_request_id = request_id
-        self.params.put(NAV_ROUTE_FAILURE_KEY, json.dumps({
-          'requestId': request_id, 'reason': 'transfer_timeout',
-        }))
+        failure = make_nav_route_failure(
+          request_id, 'route_transfer_timeout', 'device', 'ble_transfer_wait',
+          f'BLE route transfer was inactive for at least {ROUTE_TRANSFER_IDLE_TIMEOUT_SECONDS:.1f}s',
+          'Route transfer timed out before all route parts arrived',
+        )
+        self.params.put(NAV_ROUTE_FAILURE_KEY, json.dumps(failure, separators=(',', ':')))
+        cloudlog.warning(
+          f"navigationd route_request failed request={request_id} code={failure['code']} "
+          f"stage={failure['stage']} detail={failure['detail']}"
+        )
         self._clear_route_request('transfer_timeout')
         self._set_nav_status('route_unavailable')
         return
@@ -369,11 +358,75 @@ class Navigationd:
         self._route_request_cooldown_until = now + ROUTE_REQUEST_COOLDOWN_SECONDS
         self._last_failed_request_id = request_id
         self._route_request_failures += 1
-        self.params.put(NAV_ROUTE_FAILURE_KEY, json.dumps({'requestId': request_id, 'reason': 'timeout'}))
+        failure = make_nav_route_failure(
+          request_id, 'route_request_timeout', 'device', 'app_response_wait',
+          f'No route response arrived within {ROUTE_REQUEST_TIMEOUT_SECONDS:.1f}s for request {request_id}',
+          'Phone route response timed out; check the app route logs for the last Mapbox or BLE stage',
+        )
+        self.params.put(NAV_ROUTE_FAILURE_KEY, json.dumps(failure, separators=(',', ':')))
+        cloudlog.warning(
+          f"navigationd route_request failed request={request_id} code={failure['code']} "
+          f"stage={failure['stage']} detail={failure['detail']}"
+        )
         self._clear_route_request('timeout')
         self._set_nav_status('phone_timeout')
         return
+      malformed_request = make_nav_route_failure(
+        '', 'route_request_id_missing', 'device', 'route_request_validation',
+        'Pending NavRouteRequest was present but did not contain a usable requestId',
+      )
+      self.params.put(NAV_ROUTE_FAILURE_KEY, json.dumps(malformed_request, separators=(',', ':')))
+      if not self.params.get_bool('NavHasRoute'):
+        self._set_nav_status('route_unavailable')
+      cloudlog.warning(
+        f"navigationd route_request failed code={malformed_request['code']} "
+        f"stage={malformed_request['stage']} detail={malformed_request['detail']}"
+      )
       self._clear_route_request('invalid_request')
+    if (should_wait_for_gps(location_valid, bool(self.params.get(NAV_ROUTE_REQUEST_KEY)))
+        or self._last_position is None):
+      self._set_nav_status('waiting_for_gps')
+      return
+    if reason == 'reroute' and now < self._reroute_request_not_before:
+      self._set_nav_status('route_active')
+      return
+    failure_raw = self.params.get(NAV_ROUTE_FAILURE_KEY) or ''
+    failure = parse_nav_route_failure(failure_raw)
+    if failure:
+      normalised_failure = json.dumps(failure, separators=(',', ':'))
+      if normalised_failure != failure_raw:
+        self.params.put(NAV_ROUTE_FAILURE_KEY, normalised_failure)
+      failed_id = str(failure.get('requestId') or '')
+      if failure['code'] == 'failure_payload_invalid':
+        cloudlog.warning(
+          f"navigationd route_request failure code={failure['code']} stage={failure['stage']} "
+          f"detail={failure['detail']}"
+        )
+      if failed_id and failed_id != self._last_failed_request_id:
+        self._last_failed_request_id = failed_id
+        self._route_request_failures += 1
+        self._route_request_cooldown_until = now + ROUTE_REQUEST_COOLDOWN_SECONDS
+        cloudlog.warning(
+          f"navigationd route_request failure request={failed_id} "
+          f"attempt={self._route_request_failures} code={failure['code']} "
+          f"source={failure['source']} stage={failure['stage']} detail={failure['detail']}"
+        )
+    if self._route_request_failures >= ROUTE_FAILURE_RETRY_LIMIT:
+      if not route_failure_retry_ready(
+        now, self._route_request_cooldown_until, self._route_request_failures,
+      ):
+        self._set_nav_status('route_unavailable')
+        return
+      failure = parse_nav_route_failure(self.params.get(NAV_ROUTE_FAILURE_KEY))
+      cloudlog.warning(
+        f"navigationd route_request retry_after_cooldown attempt={self._route_request_failures} "
+        f"last_code={failure['code'] if failure else 'failure_record_missing'} "
+        f"last_stage={failure['stage'] if failure else 'failure_record_missing'}"
+      )
+      self._route_request_failures = 0
+      self._last_failed_request_id = ''
+      self._route_request_cooldown_until = 0.0
+      self.params.remove(NAV_ROUTE_FAILURE_KEY)
     if now < self._route_request_cooldown_until:
       self._set_nav_status('route_unavailable')
       return
@@ -718,9 +771,61 @@ class Navigationd:
       f"stop_version={self._stop_version()}"
     )
 
-  def _reject_nav_match(self, payload: str | bytes, speed: float) -> tuple[bool, float]:
+  def _log_nav_match(self, event: str, source: str, reason: str = '', **details) -> None:
+    now = monotonic()
+    event_text = safe_nav_log_value(event)
+    source_text = safe_nav_log_value(source or 'unknown')
+    reason_text = safe_nav_log_value(reason)
+    key = (f"{event_text}:{source_text}:{reason_text}:{details.get('raw_gps_service', '')}:"
+           f"{details.get('raw_gps_alive', '')}:{details.get('raw_gps_has_fix', '')}")
+    if key == self._nav_match_log_key and now - self._nav_match_log_at < 15.0:
+      return
+    self._nav_match_log_key = key
+    self._nav_match_log_at = now
+    fields = ' '.join(
+      f'{name}={safe_nav_log_value(value)}' for name, value in details.items() if value is not None
+    )
+    cloudlog.warning(
+      f"navigationd nav_road_match {event_text} source={source_text}"
+      f"{f' reason={reason_text}' if reason_text else ''}{f' {fields}' if fields else ''}"
+    )
+
+  def _raw_gps_match_details(self) -> dict:
+    seen = bool(self.sm.seen.get('gpsLocation'))
+    gps = self.sm['gpsLocation'] if seen else None
+    accuracy = getattr(gps, 'horizontalAccuracy', None) if gps is not None else None
+    timestamp = getattr(gps, 'unixTimestampMillis', None) if gps is not None else None
+    gps_speed = getattr(gps, 'speed', None) if gps is not None else None
+    satellites = getattr(gps, 'satelliteCount', None) if gps is not None else None
+    return {
+      'raw_gps_seen': int(seen),
+      'raw_gps_alive': int(bool(self.sm.alive.get('gpsLocation'))),
+      'raw_gps_service': int(bool(self.sm.valid.get('gpsLocation'))),
+      'raw_gps_has_fix': int(bool(getattr(gps, 'hasFix', False))) if seen else 0,
+      'raw_gps_accuracy_m': round(float(accuracy), 1) if isinstance(accuracy, (int, float)) and isfinite(accuracy) else None,
+      'raw_gps_timestamp_ms': int(timestamp) if type(timestamp) is int else None,
+      'raw_gps_speed_mps': round(float(gps_speed), 2) if isinstance(gps_speed, (int, float)) and isfinite(gps_speed) else None,
+      'raw_gps_satellites': int(satellites) if type(satellites) is int else None,
+    }
+
+  def _reject_nav_match(self, payload: str | bytes, speed: float, reason: str, source: str) -> tuple[bool, float]:
     self._last_gps_timestamp_ms = 0
     self._last_match_mapbox_timestamp = 0
+    try:
+      rejected_match = json.loads(payload) if payload else {}
+    except (TypeError, ValueError, json.JSONDecodeError):
+      rejected_match = {}
+    if not isinstance(rejected_match, dict):
+      rejected_match = {}
+    received_at = rejected_match.get('receivedAtMonotonic')
+    self._log_nav_match(
+      'rejected', source, reason,
+      source_timestamp=rejected_match.get('sourceTimestamp'),
+      mapbox_timestamp=rejected_match.get('mapboxMatchedAt'),
+      confidence=rejected_match.get('confidence'),
+      match_age_s=round(monotonic() - received_at, 2) if isinstance(received_at, (int, float)) and isfinite(received_at) else None,
+      **self._raw_gps_match_details(),
+    )
     if payload:
       current = self.params.get('NavRoadMatch')
       if isinstance(current, bytes):
@@ -744,38 +849,142 @@ class Navigationd:
       source = source.decode('utf-8', errors='replace')
     payload = self.params.get('NavRoadMatch') or ''
     if isinstance(payload, bytes): payload = payload.decode('utf-8', errors='replace')
+    if source == 'none':
+      car_state_live = (self.sm.seen['carState'] and self.sm.valid['carState']
+                        and self.sm.alive.get('carState', False))
+      if should_hold_stopped_position(
+        source, self._last_source_mode, self._last_position is not None,
+        self._last_gps_timestamp_ms > 0, car_state_live, v_ego,
+      ):
+        self._log_nav_match(
+          'stopped_position_held', source, 'location_source_temporarily_unavailable_while_stopped',
+          source_timestamp=self._last_gps_timestamp_ms, previous_source=self._last_source_mode,
+          speed_mps=round(v_ego, 2),
+        )
+        return True, self._last_speed_mps
+      self._last_position = None
+      self._last_gps_timestamp_ms = 0
+      self._last_match_mapbox_timestamp = 0
+      self._last_source_mode = 'none'
+      return self._reject_nav_match(payload, speed, 'no_active_location_source', source)
+    if not payload:
+      car_state_live = (self.sm.seen['carState'] and self.sm.valid['carState']
+                        and self.sm.alive.get('carState', False))
+      if should_hold_stopped_position(
+        source, self._last_source_mode, self._last_position is not None,
+        self._last_gps_timestamp_ms > 0, car_state_live, v_ego,
+      ):
+        self._log_nav_match(
+          'stopped_position_held', source, 'no_new_fix_while_vehicle_stopped',
+          source_timestamp=self._last_gps_timestamp_ms, speed_mps=round(v_ego, 2),
+        )
+        return True, self._last_speed_mps
+      return self._reject_nav_match(payload, speed, 'app_map_match_missing', source)
     try:
       match = json.loads(payload)
       if not isinstance(match, dict):
-        return self._reject_nav_match(payload, speed)
-      timestamp = match.get('sourceTimestamp')
-      mapbox_timestamp = match.get('mapboxMatchedAt')
+        return self._reject_nav_match(payload, speed, 'invalid_payload', source)
+      match_type = match.get('matchType', 'mapbox')
+      timestamp = _normalise_nav_timestamp(match.get('sourceTimestamp'))
+      mapbox_timestamp = _normalise_nav_timestamp(match.get('mapboxMatchedAt'))
       received_at = match.get('receivedAtMonotonic')
-      lat, lon = float(match.get('latitude')), float(match.get('longitude'))
-      confidence = float(match.get('confidence'))
-      now_mono = monotonic()
       stationary_hold = match.get('stationaryHold')
-      if (type(timestamp) is not int or type(mapbox_timestamp) is not int
-          or match.get('sourceMode') != source or source not in ('device', 'phone', 'combined')
-          or type(stationary_hold) is not bool
-          or type(received_at) not in (int, float) or not isfinite(received_at)
-          or not 0 <= now_mono - received_at <= 6.0
-          or not 0 < mapbox_timestamp <= timestamp
-          or (not stationary_hold and timestamp - mapbox_timestamp > 15000)
-          or not all(type(value) in (int, float) and isfinite(value) for value in (lat, lon, confidence))
-          or abs(lat) > 90 or abs(lon) > 180
-          or not 0.8 <= confidence <= 1.0):
-        return self._reject_nav_match(payload, speed)
-      matched_position = Coordinate(lat, lon)
+      if match_type not in ('mapbox', 'raw_gps'):
+        return self._reject_nav_match(payload, speed, 'unsupported_match_type', source)
+      if timestamp is None:
+        return self._reject_nav_match(payload, speed, 'invalid_timestamps', source)
+      if match.get('sourceMode') != source or source not in ('device', 'phone', 'combined'):
+        return self._reject_nav_match(payload, speed, 'source_mismatch', source)
+      if type(stationary_hold) is not bool:
+        return self._reject_nav_match(payload, speed, 'invalid_stationary_flag', source)
+      if type(received_at) not in (int, float) or not isfinite(received_at):
+        return self._reject_nav_match(payload, speed, 'invalid_receive_time', source)
+      match_age = monotonic() - received_at
+      if not 0 <= match_age <= 6.0:
+        return self._reject_nav_match(payload, speed, 'stale_receive_time', source)
+      if match_type == 'raw_gps':
+        try:
+          lat, lon = float(match.get('latitude')), float(match.get('longitude'))
+        except (TypeError, ValueError, OverflowError):
+          return self._reject_nav_match(payload, speed, 'invalid_match_fields', source)
+        if not all(isfinite(value) for value in (lat, lon)):
+          return self._reject_nav_match(payload, speed, 'invalid_match_fields', source)
+        if abs(lat) > 90 or abs(lon) > 180:
+          return self._reject_nav_match(payload, speed, 'invalid_coordinates', source)
+        vehicle_stopped = (self.sm.seen['carState'] and self.sm.valid['carState']
+                           and isfinite(v_ego) and 0 <= v_ego < NAV_STATIONARY_SPEED_MPS)
+        if stationary_hold and not vehicle_stopped:
+          return self._reject_nav_match(payload, speed, 'stationary_hold_while_moving', source)
+        # Keep the last coordinate fixed while stopped; GPS jitter must not move route progress.
+        if (stationary_hold and source == self._last_source_mode
+            and self._last_position is not None and timestamp >= self._last_gps_timestamp_ms):
+          self._last_gps_timestamp_ms = timestamp
+          self._last_bearing = None
+          self._log_nav_match(
+            'fallback_held', source, 'stationary_position_held',
+            source_timestamp=timestamp, match_age_s=round(match_age, 2),
+            accuracy_m=match.get('accuracyM'),
+          )
+          return True, self._last_speed_mps
+        if source == self._last_source_mode and timestamp == self._last_gps_timestamp_ms:
+          if (self._last_position is not None
+              and self._last_position.distance_to(Coordinate(lat, lon)) <= 0.1):
+            self._log_nav_match(
+              'fallback_held', source, 'duplicate_timestamp',
+              source_timestamp=timestamp, match_age_s=round(match_age, 2),
+            )
+            return True, self._last_speed_mps
+          return self._reject_nav_match(payload, speed, 'conflicting_duplicate_timestamp', source)
+        if source == self._last_source_mode and timestamp < self._last_gps_timestamp_ms:
+          return self._reject_nav_match(payload, speed, 'non_increasing_timestamp', source)
+        if source != self._last_source_mode:
+          self._route_request_failures = 0
+          self._last_failed_request_id = ''
+          self._route_request_cooldown_until = 0.0
+          self._same_route_reroute_not_before = 0.0
+          self._same_route_accept_position = None
+        self._last_position = Coordinate(lat, lon)
+        self._last_gps_timestamp_ms = timestamp
+        self._last_match_mapbox_timestamp = 0
+        self._last_source_mode = source
+        self._last_bearing = (float(bearing) if isinstance(bearing := match.get('bearing'), (int, float))
+                              and isfinite(bearing) and 0 <= bearing < 360 else None)
+        if isinstance(speed_mps := match.get('speedMps'), (int, float)) and isfinite(speed_mps) and speed_mps >= 0:
+          self._last_speed_mps = max(self._last_speed_mps, float(speed_mps))
+        self._log_nav_match(
+          'fallback_accepted', source, str(match.get('fallbackReason') or 'raw_gps')[:80],
+          source_timestamp=timestamp, match_age_s=round(match_age, 2),
+          **self._raw_gps_match_details(),
+        )
+        return True, self._last_speed_mps
+      if mapbox_timestamp is None:
+        return self._reject_nav_match(payload, speed, 'invalid_timestamps', source)
+      if not 0 < mapbox_timestamp <= timestamp:
+        return self._reject_nav_match(payload, speed, 'invalid_mapbox_timestamp', source)
+      if not stationary_hold and timestamp - mapbox_timestamp > 15000:
+        return self._reject_nav_match(payload, speed, 'stale_mapbox_match', source)
+      try:
+        lat, lon = float(match.get('latitude')), float(match.get('longitude'))
+        confidence = float(match.get('confidence'))
+      except (TypeError, ValueError, OverflowError):
+        return self._reject_nav_match(payload, speed, 'invalid_match_fields', source)
+      if not all(isfinite(value) for value in (lat, lon, confidence)):
+        return self._reject_nav_match(payload, speed, 'invalid_match_fields', source)
+      if abs(lat) > 90 or abs(lon) > 180:
+        return self._reject_nav_match(payload, speed, 'invalid_coordinates', source)
+      if not 0.8 <= confidence <= 1.0:
+        return self._reject_nav_match(payload, speed, 'low_confidence', source)
+
+      matched_position = Coordinate(float(lat), float(lon))
       has_previous_match = self._last_gps_timestamp_ms > 0 and self._last_position is not None
       vehicle_stopped = (self.sm.seen['carState'] and self.sm.valid['carState']
                          and isfinite(v_ego) and 0 <= v_ego < NAV_STATIONARY_SPEED_MPS)
-      if stationary_hold and (not vehicle_stopped or (has_previous_match and (
-          source != self._last_source_mode
-          or mapbox_timestamp != self._last_match_mapbox_timestamp
-          or matched_position.distance_to(self._last_position) > 0.1
-      ))):
-        return self._reject_nav_match(payload, speed)
+      if stationary_hold and (not vehicle_stopped or (has_previous_match
+          and source == self._last_source_mode and (
+            mapbox_timestamp != self._last_match_mapbox_timestamp
+            or matched_position.distance_to(self._last_position) > 0.1
+          ))):
+        return self._reject_nav_match(payload, speed, 'stationary_hold_mismatch', source)
       if source != self._last_source_mode:
         self._route_request_failures = 0
         self._last_failed_request_id = ''
@@ -783,7 +992,7 @@ class Navigationd:
         self._same_route_reroute_not_before = 0.0
         self._same_route_accept_position = None
         self._last_match_mapbox_timestamp = 0
-      if not stationary_hold or not has_previous_match:
+      if source != self._last_source_mode or not stationary_hold or not has_previous_match:
         self._last_match_mapbox_timestamp = mapbox_timestamp
       self._last_position = matched_position
       self._last_gps_timestamp_ms = timestamp
@@ -792,9 +1001,15 @@ class Navigationd:
                             and isfinite(bearing) and 0 <= bearing < 360 else None)
       if isinstance(speed_mps := match.get('speedMps'), (int, float)) and isfinite(speed_mps) and speed_mps >= 0:
         self._last_speed_mps = max(self._last_speed_mps, float(speed_mps))
+      self._log_nav_match(
+        'accepted', source, confidence=round(float(confidence), 2),
+        source_timestamp=timestamp, mapbox_timestamp=mapbox_timestamp,
+        match_age_s=round(match_age, 2), stationary_hold=int(stationary_hold),
+        **self._raw_gps_match_details(),
+      )
       return True, self._last_speed_mps
-    except (TypeError, ValueError, OverflowError):
-      return self._reject_nav_match(payload, speed)
+    except (TypeError, ValueError, OverflowError, json.JSONDecodeError):
+      return self._reject_nav_match(payload, speed, 'malformed_payload', source)
 
   def _navigation_position(self) -> Coordinate | None:
     if self._last_position is None or self._last_gps_timestamp_ms <= 0:
@@ -819,7 +1034,18 @@ class Navigationd:
     if (progress := self._route.get_progress(navigation_position)) is None: return None, None
     now = monotonic()
     off_route = self._route.off_route_distance_exceeded(progress, v_ego)
-    misaligned = self._route.route_bearing_misaligned(progress.closest_segment_index, self._last_bearing, v_ego)
+    misaligned = (
+      v_ego >= BEARING_REROUTE_MIN_SPEED_MPS
+      and self._route.route_bearing_misaligned(progress.closest_segment_index, self._last_bearing, v_ego)
+    )
+    route_bearing = (
+      self._route.bearings[progress.closest_segment_index]
+      if 0 <= progress.closest_segment_index < len(self._route.bearings) else None
+    )
+    bearing_difference = None
+    if route_bearing is not None and self._last_bearing is not None:
+      raw_difference = abs((float(self._last_bearing) % 360.0) - route_bearing)
+      bearing_difference = min(raw_difference, 360.0 - raw_difference)
     arrived = self._route.arrived(progress)
     self._off_route_started_at = self._bump_timer(self._off_route_started_at, off_route and not arrived, now)
     self._bearing_misaligned_started_at = self._bump_timer(self._bearing_misaligned_started_at, misaligned and not arrived, now)
@@ -827,7 +1053,11 @@ class Navigationd:
     if not off_route: self._off_route_started_at = None
     if not misaligned: self._bearing_misaligned_started_at = None
     if not arrived: self._arrival_started_at = None
-    return progress, {"offRoute": off_route, "misaligned": misaligned, "arrived": arrived, "now": now}
+    return progress, {
+      "offRoute": off_route, "misaligned": misaligned, "arrived": arrived, "now": now,
+      "bearing": self._last_bearing, "routeBearing": route_bearing,
+      "bearingDifference": bearing_difference, "speed": v_ego,
+    }
 
   def _maybe_flags(self, progress: RouteProgress | None, route_state: dict | None) -> bool:
     if self._route is None or self._route_dest_key != self._last_dest_key or progress is None or route_state is None:
@@ -836,7 +1066,9 @@ class Navigationd:
     need_reroute = False
     if progress.current_step_index < len(self._route.steps) - 1:
       need = self._timer_expired(self._off_route_started_at, REROUTE_TRIGGER_SECONDS, now)
-      need = need or self._timer_expired(self._bearing_misaligned_started_at, REROUTE_TRIGGER_SECONDS, now)
+      need = need or self._timer_expired(
+        self._bearing_misaligned_started_at, BEARING_REROUTE_TRIGGER_SECONDS, now
+      )
       need_reroute = bool(need)
       if need_reroute and self._same_route_reroute_blocked(now):
         need_reroute = False
@@ -846,6 +1078,10 @@ class Navigationd:
           f"navigationd reroute_needed={int(need_reroute)} dest={self._last_dest_key} "
           f"off_route={int(bool(route_state.get('offRoute')))} "
           f"misaligned={int(bool(route_state.get('misaligned')))} "
+          f"bearing_deg={route_state.get('bearing')} "
+          f"route_bearing_deg={route_state.get('routeBearing')} "
+          f"bearing_diff_deg={route_state.get('bearingDifference')} "
+          f"speed_mps={float(route_state.get('speed') or 0):.1f} "
           f"remaining_m={float(progress.distance_remaining):.0f}"
         )
       with nav_stop_list_lock():
@@ -899,9 +1135,20 @@ class Navigationd:
     self.pm.send("navInstruction", msg)
 
   def _publish_state(self, progress: RouteProgress | None, location_valid: bool) -> None:
-    if self._route is None or progress is None or not location_valid or self._control_suppressed or self.params.get_bool('IsOffroad'):
+    clear_reason = (
+      'route_missing' if self._route is None else
+      'progress_unavailable' if progress is None else
+      'gps_invalid' if not location_valid else
+      'control_suppressed' if self._control_suppressed else
+      'offroad' if self.params.get_bool('IsOffroad') else ''
+    )
+    if clear_reason:
       if self._last_nav_state is not None:
-        cloudlog.warning("navigationd instruction_state cleared suppressed_or_no_route")
+        cloudlog.warning(
+          f"navigationd instruction_state cleared reason={clear_reason} "
+          f"gps_valid={int(location_valid)} route={int(self._route is not None)} "
+          f"suppressed={int(self._control_suppressed)}"
+        )
         self.params.remove(NAV_INSTRUCTION_STATE_KEY)
         self._last_nav_state = None
       return
@@ -1080,7 +1327,7 @@ class Navigationd:
       if not stop_advanced:
         if dest is not None and self.params.get_bool('IsOffroad'):
           self._set_nav_status('paused_offroad')
-        elif dest is not None and not location_valid:
+        elif dest is not None and should_wait_for_gps(location_valid, bool(self.params.get(NAV_ROUTE_REQUEST_KEY))):
           self._set_nav_status('waiting_for_gps')
         elif dest is not None and (self._route is None or self.params.get_bool('NavRerouteNeeded')):
           self._maybe_request_route(
