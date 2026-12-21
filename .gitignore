@@ -108,3 +108,6 @@ build/
 .context/
 PLAN.md
 TASK.md
+
+# KA2 WIP (keep locally; not part of bumpbump bring-up)
+openpilot/selfdrive/pandad/usb.cc
