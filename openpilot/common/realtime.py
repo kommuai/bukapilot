@@ -33,9 +33,29 @@ def drop_realtime() -> None:
     os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(0))
 
 
+def _online_cores() -> set[int]:
+  try:
+    spec = open('/sys/devices/system/cpu/online').read().strip()
+  except OSError:
+    return set()
+  cores: set[int] = set()
+  for part in spec.split(','):
+    if '-' in part:
+      start, end = part.split('-', 1)
+      cores.update(range(int(start), int(end) + 1))
+    elif part:
+      cores.add(int(part))
+  return cores
+
+
 def set_core_affinity(cores: list[int]) -> None:
   if sys.platform == 'linux' and not PC:
-    os.sched_setaffinity(0, cores)
+    online = _online_cores()
+    allowed = [core for core in cores if core in online] if online else list(cores)
+    if not allowed and online:
+      # Requested cores are offline (KA2 exposes 0-4, modeld asks for 7).
+      allowed = [max(online)]
+    os.sched_setaffinity(0, allowed or cores)
 
 
 def config_realtime_process(cores: int | list[int], priority: int) -> None:
