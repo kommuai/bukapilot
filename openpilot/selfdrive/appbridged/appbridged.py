@@ -858,7 +858,7 @@ class AppBridge:
 
     bool_keys = {
       'OpenpilotEnabledToggle', 'QuietMode', 'IsAlcEnabled', 'IsLdwEnabled',
-      'SshEnabled', 'ConditionalExperimentalMode', 'RecordFront', 'UpdateAvailable',
+      'SshEnabled', 'RecordFront', 'UpdateAvailable',
       'UpdaterFetchAvailable'
     }
     string_keys = {
