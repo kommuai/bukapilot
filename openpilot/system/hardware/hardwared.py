@@ -18,6 +18,7 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import DT_HW
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.common.hardware import HARDWARE, COMMA_HARDWARE, KA2, PC
+from openpilot.common.hardware.ka2.onboarding import ensure_ka2_onboarding_params
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.git import get_short_branch
 from openpilot.common.hardware.usb import CHESTNUT_FW_VERSION, CHESTNUT_USB_PRODUCT, get_usb_state, get_usb_topology, is_chestnut_usb_id, set_usb_state
@@ -38,6 +39,15 @@ TEMP_TAU = 5.   # 5s time constant
 DISCONNECT_TIMEOUT = 5.  # wait 5 seconds before going offroad after disconnect so you get an alert
 PANDA_STATES_TIMEOUT = round(1000 / SERVICE_LIST['pandaStates'].frequency * 1.5)  # 1.5x the expected pandaState frequency
 ONROAD_CYCLE_TIME = 1  # seconds to wait offroad after requesting an onroad cycle
+
+
+def _status_dict(msg) -> dict:
+  try:
+    return strip_deprecated_keys(msg.to_dict())
+  except RuntimeError:
+    cloudlog.error("failed to serialize capnp message for STATUS_PACKET")
+    return {}
+
 
 class Chestnut:
   # flash before going onroad, modeld ignores chestnut until the product string matches
@@ -354,6 +364,9 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     # **** starting logic ****
 
+    if KA2:
+      ensure_ka2_onboarding_params(params)
+
     startup_conditions["up_to_date"] = params.get("Offroad_ConnectivityNeeded") is None or params.get_bool("DisableUpdates") or params.get_bool("SnoozeUpdate")
     startup_conditions["no_excessive_actuation"] = params.get("Offroad_ExcessiveActuation") is None
     startup_conditions["not_uninstalling"] = not params.get_bool("DoUninstall")
@@ -462,10 +475,10 @@ def hardware_thread(end_event, hw_queue) -> None:
     if rising_edge_started or (count % int(status_packet_interval / DT_HW)) == 0:
       dat = {
         'count': count,
-        'pandaStates': [strip_deprecated_keys(p.to_dict()) for p in pandaStates],
-        'peripheralState': strip_deprecated_keys(peripheralState.to_dict()),
-        'location': (strip_deprecated_keys(sm["gpsLocationExternal"].to_dict()) if sm.alive["gpsLocationExternal"] else None),
-        'deviceState': strip_deprecated_keys(msg.to_dict())
+        'pandaStates': [_status_dict(p) for p in pandaStates],
+        'peripheralState': _status_dict(peripheralState),
+        'location': (_status_dict(sm["gpsLocationExternal"]) if sm.alive["gpsLocationExternal"] else None),
+        'deviceState': _status_dict(msg),
       }
       cloudlog.event("STATUS_PACKET", **dat)
 
