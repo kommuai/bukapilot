@@ -16,7 +16,7 @@ class ALCHelper:
     one_blinker = carstate.leftBlinker != carstate.rightBlinker
     changing_lanes = lc_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
     below_lane_change_speed = carstate.vEgo < LANE_CHANGE_SPEED_MIN
-    lat_active = active and not carstate.lkaDisabled
+    lat_active = active and not carstate.invalidLkasSetting
 
     # Check if blinker was on when below lane change speed for ALC or when lat not active
     if one_blinker:

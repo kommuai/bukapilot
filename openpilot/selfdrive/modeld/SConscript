@@ -84,7 +84,9 @@ else:
   print("\033[93mmodeld: ONNX looks like a git-lfs pointer; skipping tinygrad compile\033[0m")
 
 if device == 'KA2':
-  # RKNN C++ runners; Python uses runners/*_rknn.py (rknnlite) until legacy Cython bindings are ported.
+  # Production KA2 daemons load these from the modeld package.
+  lenv.SharedLibrary('ka2_dm', ['ka2_dm.c'], LIBS=['rknnrt'])
+  lenv.SharedLibrary('ka2_cl', ['ka2_cl.c'], LIBS=['OpenCL'])
   rknn_rpath = ["/usr/local/lib", "/system/vendor/lib64", "/usr/lib/aarch64-linux-gnu"]
   for name in ('rknnmodel', 'driving_rknnmodel', 'dmonitoring_rknnmodel'):
     lenv.Library(name, [f'runners/{name}.cc'], LIBS=['rknnrt'], RPATH=rknn_rpath)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, cast
+import atexit
 import base64
 import ctypes
 import gc
@@ -32,6 +33,7 @@ from msgq.visionipc import VisionIpcClient, VisionBuf
 from opendbc.car.car_helpers import get_demo_car_params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
+from openpilot.common.hardware import KA2
 from openpilot.common.hardware.usb import cable_connected, usb_host_connected
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import config_realtime_process, DT_MDL
@@ -148,10 +150,26 @@ def compile_copy(tensor: Tensor) -> Callable[[], Tensor]:
   return lambda: jit([], {})
 
 
+def ka2_image_cache():
+  # Tinygrad resolves generated kernel calls in DLL insertion order. Override only
+  # clCreateImage, before linking the JIT. The native cache is scoped to run_model.
+  from types import SimpleNamespace
+  from tinygrad.runtime.support.c import DLL
+  cache = ctypes.CDLL(str(MODELS_DIR.parent / 'libka2_cl.so'))
+  cache.ka2_cache_enable.argtypes = [ctypes.c_int]
+  cache.ka2_cache_enable.restype = None
+  cache.ka2_cache_clear.restype = None
+  if 'ka2_views' not in DLL._loaded_:
+    DLL._loaded_ = {'ka2_views': SimpleNamespace(clCreateImage=cache.ka2_create_image), **DLL._loaded_}
+    atexit.register(cache.ka2_cache_clear)
+  return cache
+
+
 class ModelState:
   prev_desire: np.ndarray  # for tracking the rising edge of the pulse
 
   def __init__(self, cam_w: int, cam_h: int, chestnut: bool):
+    self.image_cache = ka2_image_cache() if KA2 and not chestnut else None
     jits = load_oob(modeld_pkl_path(chestnut), chestnut)
     self.model_device = jits['input_specs']['new_img'][2]
     self.input_shapes = {name: (shape, np.dtype(dtype)) for name, (shape, dtype, _) in jits['input_specs'].items()}
@@ -193,16 +211,33 @@ class ModelState:
       self.input_queues[name] = input_view(self.input_device._buffer(), shape, dtypes.float32, offset)
       offset += round_up(self.npy[name].nbytes, 128)
     self.frames = self.packed_input[npy_size:].reshape(2, self.frame_copy_size)
+    self.header = memoryview(self.packed_input[:npy_size])
     self.warp_inputs = {'input_frame': input_view(self.input_device._buffer(), self.frames.shape, dtypes.uint8, npy_size),
                         'M_inv': self.input_queues.pop('tfm')}
 
   def slice_outputs(self, model_outputs: np.ndarray, output_slices: dict[str, slice]) -> dict[str, np.ndarray]:
     return {k: model_outputs[np.newaxis, v] for k,v in output_slices.items()}
 
+  def upload_frames(self, bufs: Mapping[str, VisionBuf | np.ndarray]) -> None:
+    if self.model_device == 'CL' and KA2:
+      from tinygrad.runtime.ops_cl import enqueue_write_buffer
+      device = Device[self.model_device]
+      dst = self.input_device._buffer()
+      # Header, both NV12 frames and the warp use one in-order CL queue.
+      enqueue_write_buffer(device, dst, 0, self.header)
+      for i, key in enumerate(self.vision_input_names):
+        frame = np.frombuffer(bufs[key].data, dtype=np.uint8, count=self.frame_copy_size)
+        if not frame.flags.writeable:
+          frame = frame.copy()
+        enqueue_write_buffer(device, dst, self.header.nbytes + i * self.frame_copy_size, memoryview(frame))
+    else:
+      for i, key in enumerate(self.vision_input_names):
+        np.copyto(self.frames[i], np.frombuffer(bufs[key].data, dtype=np.uint8, count=self.frame_copy_size))
+      self.copy_inputs()
+
   def run(self, bufs: Mapping[str, VisionBuf | np.ndarray], transforms: dict[str, np.ndarray],
           inputs: dict[str, np.ndarray], after_enqueue: Callable[[], None] | None = None) -> dict[str, np.ndarray]:
     for i, key in enumerate(self.vision_input_names):
-      np.copyto(self.frames[i], np.frombuffer(bufs[key].data, dtype=np.uint8, count=self.frame_copy_size))
       self.npy['tfm'][i] = transforms[key]
 
     # Model decides when action is completed, so desire input is just a pulse triggered on rising edge
@@ -212,14 +247,23 @@ class ModelState:
     self.npy['traffic_convention'][:] = inputs['traffic_convention']
     self.npy['action_t'][:] = inputs['action_t']
 
-    self.copy_inputs()
+    self.upload_frames(bufs)
     self.input_queues['new_img'] = self.run_warp(**self.warp_inputs)
-    self.run_model(output_buffers=self.outputs, **self.input_queues)
+    if self.image_cache is not None:
+      self.image_cache.ka2_cache_enable(1)
+    try:
+      self.run_model(output_buffers=self.outputs, **self.input_queues)
+    finally:
+      if self.image_cache is not None:
+        self.image_cache.ka2_cache_enable(0)
     if self.chestnut and (err := Device[cast(str, self.outputs['outputs'].device)].error_state.host.view(fmt='q')[0]):
       raise RuntimeError(f"chestnut failed with {err}")
     if after_enqueue is not None:
       after_enqueue()
     model_output = self.copy_outputs().numpy()[0]
+    if self.model_device == 'CL' and KA2:
+      # Complete pending uploads and release their host views before the next recv.
+      Device[self.model_device].synchronize()
     if self.chestnut and not np.all(np.isfinite(model_output)):
       raise RuntimeError("model output not finite")
     for name, next_name in self.state_pairs.items():
@@ -310,6 +354,9 @@ def main(demo=False):
   if model is None:
     model = small_model
   assert model is not None
+  if KA2 and not model.chestnut:
+    # Compile on dummy inputs before consuming a real frame. warmup resets recurrent state.
+    model.warmup()
   params.put_bool("ChestnutLoading", False)
   cloudlog.warning(f"models loaded in {time.monotonic() - st:.1f}s, modeld starting")
 
@@ -337,6 +384,7 @@ def main(demo=False):
   buf_main, buf_extra = None, None
   meta_main = FrameMeta()
   meta_extra = FrameMeta()
+  out_of_sync_reported = False
 
   if demo:
     CP = get_demo_car_params()
@@ -375,9 +423,10 @@ def main(demo=False):
         cloudlog.debug("vipc_client_extra no frame")
         continue
 
-      if abs(meta_main.timestamp_sof - meta_extra.timestamp_sof) > 10000000:
+      if abs(meta_main.timestamp_sof - meta_extra.timestamp_sof) > 10000000 and not out_of_sync_reported:
         cloudlog.error(f"frames out of sync! main: {meta_main.frame_id} ({meta_main.timestamp_sof / 1e9:.5f}),\
                          extra: {meta_extra.frame_id} ({meta_extra.timestamp_sof / 1e9:.5f})")
+        out_of_sync_reported = True
 
     else:
       # Use single camera

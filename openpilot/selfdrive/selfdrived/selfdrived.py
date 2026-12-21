@@ -573,7 +573,7 @@ class SelfdriveD:
     self.update_events(CS)
     if not self.CP.passive and self.initialized:
       self.enabled, self.active = self.state_machine.update(self.events)
-    self.active = self.active and (self.alc_active or CS.leftBlinker == CS.rightBlinker) and not CS.lkaDisabled
+    self.active = self.active and (self.alc_active or CS.leftBlinker == CS.rightBlinker) and not CS.invalidLkasSetting
     self.update_alerts(CS)
 
     self.publish_selfdriveState(CS)

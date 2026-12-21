@@ -41,11 +41,26 @@ PANDA_STATES_TIMEOUT = round(1000 / SERVICE_LIST['pandaStates'].frequency * 1.5)
 ONROAD_CYCLE_TIME = 1  # seconds to wait offroad after requesting an onroad cycle
 
 
-def _status_dict(msg) -> dict:
+def _set_device_network_info(device_state, info: dict | None) -> None:
+  if not info:
+    return
+  ni = device_state.networkInfo
+  ni.technology = str(info.get('technology', ''))
+  ni.operator = str(info.get('operator', ''))
+  ni.band = str(info.get('band', ''))
+  ni.channel = int(info.get('channel', 0)) & 0xFFFF
+  ni.extra = str(info.get('extra', ''))
+  ni.state = str(info.get('state', ''))
+
+
+def _status_dict(msg, field: str = "") -> dict:
+  if msg is None:
+    return {}
   try:
-    return strip_deprecated_keys(msg.to_dict())
-  except RuntimeError:
-    cloudlog.error("failed to serialize capnp message for STATUS_PACKET")
+    reader = msg.as_reader() if hasattr(msg, 'as_reader') else msg
+    return strip_deprecated_keys(reader.to_dict())
+  except RuntimeError as e:
+    cloudlog.error(f"failed to serialize capnp message for STATUS_PACKET ({field or 'unknown'}): {e!r}")
     return {}
 
 
@@ -320,8 +335,7 @@ def hardware_thread(end_event, hw_queue) -> None:
     msg.deviceState.networkMetered = last_hw_state.network_metered
     msg.deviceState.networkStrength = last_hw_state.network_strength
     msg.deviceState.networkStats = last_hw_state.network_stats
-    if last_hw_state.network_info is not None:
-      msg.deviceState.networkInfo = last_hw_state.network_info
+    _set_device_network_info(msg.deviceState, last_hw_state.network_info)
 
     msg.deviceState.modemTempC = last_hw_state.modem_temps
 
@@ -475,10 +489,11 @@ def hardware_thread(end_event, hw_queue) -> None:
     if rising_edge_started or (count % int(status_packet_interval / DT_HW)) == 0:
       dat = {
         'count': count,
-        'pandaStates': [_status_dict(p) for p in pandaStates],
-        'peripheralState': _status_dict(peripheralState),
-        'location': (_status_dict(sm["gpsLocationExternal"]) if sm.alive["gpsLocationExternal"] else None),
-        'deviceState': _status_dict(msg),
+        'pandaStates': [_status_dict(p, 'pandaState') for p in pandaStates],
+        'peripheralState': _status_dict(peripheralState, 'peripheralState'),
+        'location': (_status_dict(sm["gpsLocationExternal"], 'gpsLocationExternal')
+                     if sm.alive["gpsLocationExternal"] else None),
+        'deviceState': _status_dict(msg.deviceState, 'deviceState'),
       }
       cloudlog.event("STATUS_PACKET", **dat)
 

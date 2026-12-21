@@ -478,8 +478,23 @@ class HardwareKa2(HardwareBase):
     )
 
   def set_power_save(self, powersave_enabled):
+    # Policy 6 covers camerad and modeld. Its sysfs files remain present even
+    # when both cores are offline, in which case the kernel rejects writes.
+    def set_camera_governor(governor: str):
+      policy = Path('/sys/devices/system/cpu/cpufreq/policy6')
+      try:
+        if (policy / 'affected_cpus').read_text().strip():
+          sudo_write(governor, str(policy / 'scaling_governor'))
+      except OSError:
+        # CPU hotplug may race the governor write.
+        return
+
+    if powersave_enabled:
+      set_camera_governor('schedutil')
     for i in range(5, 8):
       sudo_write('0' if powersave_enabled else '1', f'/sys/devices/system/cpu/cpu{i}/online')
+    if not powersave_enabled:
+      set_camera_governor('performance')
     for n in ('0', '4'):
       sudo_write('ondemand' if powersave_enabled else 'performance', f'/sys/devices/system/cpu/cpufreq/policy{n}/scaling_governor')
 

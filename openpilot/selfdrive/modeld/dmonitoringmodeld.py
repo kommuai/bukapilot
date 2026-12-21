@@ -125,6 +125,12 @@ class ModelStateRKNN:
     self.numpy_inputs = {'calib': np.zeros(self.input_shapes['calib'], dtype=np.float32)}
     self.warper = ModelInputWarper(cam_w, cam_h, jits['input_specs']['input_img'][2])
     self.output_size = int(np.prod(output_shape))
+    self.direct = None
+    if KA2:
+      from openpilot.selfdrive.modeld.ka2_dm import DirectMonitoring
+      self.direct = DirectMonitoring(DMONITORING_RKNN_PATH, self.input_shapes, self.output_size, cam_w, cam_h)
+      cloudlog.info("KA2 driver monitoring using direct FP16 inputs, %d outputs", self.output_size)
+      return
     self._rknn_cpp = None
     self._rknn = None
     try:
@@ -138,6 +144,8 @@ class ModelStateRKNN:
       self._rknn = DMonitoringRKNNRunner(MODELS_DIR, metadata, tuple(output_shape))
 
   def run(self, buf: VisionBuf, calib: np.ndarray, transform: np.ndarray) -> tuple[np.ndarray, float]:
+    if self.direct is not None:
+      return self.direct.run(buf, calib, transform, self.warper)
     self.numpy_inputs['calib'][0, :] = calib
     input_img = self.warper.run(buf, transform).numpy().reshape(self.input_shapes['input_img'])
     t1 = time.perf_counter()
@@ -191,7 +199,7 @@ def get_driverstate_packet(model_output, frame_id: int, location_ts: int, exec_t
 
 
 def main():
-  config_realtime_process(7, 5)
+  config_realtime_process(5 if KA2 else 7, 5)
 
   cloudlog.warning("connecting to cabin stream")
   vipc_client = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_CABIN, True)

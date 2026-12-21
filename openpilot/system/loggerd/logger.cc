@@ -6,6 +6,7 @@
 #include <iostream>
 #include <sstream>
 #include <random>
+#include <ctime>
 
 #include "common/params.h"
 #include "common/swaglog.h"
@@ -116,6 +117,17 @@ std::string logger_get_identifier(std::string key) {
   return util::string_format("%08x--%s", cnt, ss.str().c_str());
 }
 
+
+std::string logger_get_route_name() {
+  // Datetime format: YYYY-MM-DD--HH-MM-SS (matches comma/bukapilot style)
+  time_t now = time(nullptr);
+  struct tm tm;
+  gmtime_r(&now, &tm);
+  char buf[32];
+  strftime(buf, sizeof(buf), "%Y-%m-%d--%H-%M-%S", &tm);
+  return std::string(buf);
+}
+
 static void log_sentinel(LoggerState *log, SentinelType type, int exit_signal = 0) {
   MessageBuilder msg;
   auto sen = msg.initEvent().initSentinel();
@@ -125,9 +137,16 @@ static void log_sentinel(LoggerState *log, SentinelType type, int exit_signal = 
 }
 
 LoggerState::LoggerState(const std::string &log_root) {
-  route_name = logger_get_identifier("RouteCount");
+  route_name = logger_get_route_name();
   route_path = log_root + "/" + route_name;
   init_data = logger_build_init_data(true);
+
+  // Keep RouteCount increments for existing param/debug workflows.
+  Params params;
+  std::string cnt_str = params.get("RouteCount");
+  uint32_t cnt = 0;
+  try { cnt = std::stoul(cnt_str); } catch (...) {}
+  params.put("RouteCount", std::to_string(cnt + 1));
 }
 
 LoggerState::~LoggerState() {
