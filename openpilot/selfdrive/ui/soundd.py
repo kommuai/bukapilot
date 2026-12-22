@@ -3,6 +3,7 @@ import numpy as np
 import time
 import wave
 import os
+import subprocess
 
 
 from openpilot.cereal import log, messaging
@@ -32,6 +33,9 @@ VOLUME_BASE = 20
 if HARDWARE.get_device_type() == "tizi":
   AMBIENT_DB = 30
   VOLUME_BASE = 10
+elif HARDWARE.get_device_type() == "ka2":
+  # KA2 sound-pressure input currently reports 0 dB; keep alerts at full gain.
+  MIN_VOLUME = MAX_VOLUME
 
 AudibleAlert = log.SelfdriveState.AudibleAlert
 params = Params()
@@ -265,6 +269,9 @@ class Soundd:
 
 def main():
   s = Soundd()
+  if HARDWARE.get_device_type() == "ka2":
+    subprocess.run(["amixer", "-c", "0", "sset", "PCM", "100%"], check=True)
+    subprocess.run(["amixer", "-c", "0", "sset", "Speaker", "on"], check=True)
   s.soundd_thread()
 
 

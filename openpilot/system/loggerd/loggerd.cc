@@ -57,10 +57,12 @@ struct RemoteEncoder {
   std::unique_ptr<VideoWriter> writer;
   int encoderd_segment_offset;
   int current_segment = -1;
-  std::vector<Message *> q;
+  std::vector<std::pair<int, std::unique_ptr<Message>>> q;
   int dropped_frames = 0;
   bool recording = false;
-  bool marked_ready_to_rotate = false;
+  int ready_for_segment = -1;
+  int last_encoder_segment = -1;
+  uint32_t last_encode_id = 0;
   bool seen_first_packet = false;
   bool audio_initialized = false;
 };
@@ -124,15 +126,38 @@ int handle_encoder_msg(LoggerdState *s, Message *msg, std::string &name, struct 
   // encoderd can have started long before loggerd
   if (!re.seen_first_packet) {
     re.seen_first_packet = true;
-    re.encoderd_segment_offset = idx.getSegmentNum();
+    re.encoderd_segment_offset = idx.getSegmentNum() - s->logger.segment();
     if (encoder_info.rotation_barrier) {
       ++s->max_waiting;  // only count main encoders so a disabled/missing camera doesn't stall rotation
     }
     LOGD("%s: has encoderd offset %d", name.c_str(), re.encoderd_segment_offset);
   }
-  int offset_segment_num = idx.getSegmentNum() - re.encoderd_segment_offset;
+  const int encoder_segment = idx.getSegmentNum();
+  const int logger_segment = s->logger.segment();
+  const bool restarted = re.last_encoder_segment >= 0 && idx.getEncodeId() < re.last_encode_id;
+  const bool new_encoder_segment = encoder_segment != re.last_encoder_segment;
+  re.last_encoder_segment = encoder_segment;
+  re.last_encode_id = idx.getEncodeId();
+  int offset_segment_num = encoder_segment - re.encoderd_segment_offset;
 
-  if (offset_segment_num == s->logger.segment()) {
+  // A timed rotation can put loggerd ahead of encoderd. Drop late packets
+  // from the old segment; recover at the next encoder segment boundary.
+  // A restarted encoder may also reset its segment and encode counters.
+  if (restarted || (new_encoder_segment && offset_segment_num < logger_segment) ||
+      offset_segment_num > logger_segment + 1) {
+    const int target = (re.current_segment == logger_segment || offset_segment_num > logger_segment)
+                       ? logger_segment + 1 : logger_segment;
+    re.encoderd_segment_offset = encoder_segment - target;
+    offset_segment_num = target;
+    re.q.clear();
+    if (target == logger_segment && re.ready_for_segment == logger_segment) {
+      --s->ready_to_rotate;
+      re.ready_for_segment = -1;
+    }
+    LOGW("%s: resync encoder segment %d to logger segment %d", name.c_str(), encoder_segment, target);
+  }
+
+  if (offset_segment_num == logger_segment) {
     // loggerd is now on the segment that matches this packet
 
     // if this is a new segment, we close any possible old segments, move to the new, and process any queued packets
@@ -143,34 +168,39 @@ int handle_encoder_msg(LoggerdState *s, Message *msg, std::string &name, struct 
         re.writer.reset(new VideoWriter(s->logger.segmentPath().c_str(),
                                         encoder_info.filename, idx.getType() != cereal::EncodeIndex::Type::FULL_H_E_V_C,
                                         edata.getWidth(), edata.getHeight(), encoder_info.fps, idx.getType()));
-        re.recording = false;
         re.audio_initialized = false;
       }
       re.current_segment = s->logger.segment();
-      re.marked_ready_to_rotate = false;
+      re.recording = false;
     }
     if (re.audio_initialized || !encoder_info.include_audio) {
       // we are in this segment now, process any queued messages before this one
       if (!re.q.empty()) {
-        for (auto qmsg : re.q) {
-          capnp::FlatArrayMessageReader reader({(capnp::word *)qmsg->getData(), qmsg->getSize() / sizeof(capnp::word)});
-          bytes_count += write_encode_data(s, reader.getRoot<cereal::Event>(), re, encoder_info);
-          delete qmsg;
+        for (auto it = re.q.begin(); it != re.q.end();) {
+          if (it->first > logger_segment) {
+            ++it;
+            continue;
+          }
+          if (it->first == logger_segment) {
+            const auto &qmsg = it->second;
+            capnp::FlatArrayMessageReader reader({(capnp::word *)qmsg->getData(), qmsg->getSize() / sizeof(capnp::word)});
+            bytes_count += write_encode_data(s, reader.getRoot<cereal::Event>(), re, encoder_info);
+          }
+          it = re.q.erase(it);
         }
-        re.q.clear();
       }
       bytes_count += write_encode_data(s, event, re, encoder_info);
       delete msg;
-    } else if (re.q.size() > MAIN_FPS*10) {
+    } else if (re.q.size() >= MAIN_FPS*10) {
       LOGE_100("%s: dropping frame waiting for audio initialization, queue is too large", name.c_str());
       delete msg;
     } else {
-      re.q.push_back(msg); // queue up all the new segment messages, they go in after audio is initialized
+      re.q.emplace_back(offset_segment_num, std::unique_ptr<Message>(msg)); // queue up all the new segment messages, they go in after audio is initialized
     }
   } else if (offset_segment_num > s->logger.segment()) {
     // encoderd packet has a newer segment, this means encoderd has rolled over
-    if (encoder_info.rotation_barrier && !re.marked_ready_to_rotate) {
-      re.marked_ready_to_rotate = true;
+    if (encoder_info.rotation_barrier && re.ready_for_segment != logger_segment) {
+      re.ready_for_segment = logger_segment;
       ++s->ready_to_rotate;
       LOGD("rotate %d -> %d ready %d/%d for %s",
         s->logger.segment(), offset_segment_num,
@@ -178,19 +208,16 @@ int handle_encoder_msg(LoggerdState *s, Message *msg, std::string &name, struct 
     }
 
     // TODO: define this behavior, but for now don't leak
-    if (re.q.size() > MAIN_FPS*10) {
+    if (re.q.size() >= MAIN_FPS*10) {
       LOGE_100("%s: dropping frame, queue is too large", name.c_str());
       delete msg;
     } else {
       // queue up all the new segment messages, they go in after the rotate
-      re.q.push_back(msg);
+      re.q.emplace_back(offset_segment_num, std::unique_ptr<Message>(msg));
     }
   } else {
-    LOGE("%s: encoderd packet has a older segment!!! idx.getSegmentNum():%d s->logger.segment():%d re.encoderd_segment_offset:%d",
-      name.c_str(), idx.getSegmentNum(), s->logger.segment(), re.encoderd_segment_offset);
-    // free the message, it's useless. this should never happen
-    // actually, this can happen if you restart encoderd
-    re.encoderd_segment_offset = -s->logger.segment();
+    LOGE_100("%s: dropping late encoder segment %d (logger segment %d, offset %d)",
+      name.c_str(), encoder_segment, logger_segment, re.encoderd_segment_offset);
     delete msg;
   }
 
@@ -319,7 +346,22 @@ void loggerd_thread() {
           delete msg;
         }
 
+        const int previous_segment = s.logger.segment();
         rotate_if_needed(&s);
+        if (s.logger.segment() != previous_segment) {
+          for (auto &[_, encoder] : remote_encoders) {
+            encoder.writer.reset();
+            encoder.recording = false;
+            encoder.audio_initialized = false;
+            for (auto it = encoder.q.begin(); it != encoder.q.end();) {
+              if (it->first < s.logger.segment()) {
+                it = encoder.q.erase(it);
+              } else {
+                ++it;
+              }
+            }
+          }
+        }
 
         if ((++msg_count % 10000) == 0) {
           double seconds = (millis_since_boot() - start_ts) / 1000.0;
