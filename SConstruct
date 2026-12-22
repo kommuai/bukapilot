@@ -66,9 +66,10 @@ assert arch in [
   "Darwin",       # macOS arm64 (x86 not supported)
 ]
 
-pkg_names = ['acados', 'capnproto', 'ffmpeg', 'json11', 'ncurses', 'zstd']
+pkg_names = ['acados', 'capnproto', 'ffmpeg', 'json11', 'zstd']
 pkgs = [importlib.import_module(name) for name in pkg_names]
 acados = pkgs[pkg_names.index('acados')]
+capnproto = pkgs[pkg_names.index('capnproto')]
 ffmpeg = pkgs[pkg_names.index('ffmpeg')]
 ffmpeg_libs = ['avformat', 'avcodec', 'swresample', 'avutil']
 acados_include_dirs = [
@@ -165,6 +166,7 @@ env = Environment(
   tools=["default", "compilation_db", "rednose_filter"],
   toolpath=["#rednose_repo/site_scons/site_tools"],
 )
+env.PrependENVPath("PATH", capnproto.BIN_DIR)
 # SCons' Darwin linker tool doesn't define the variables used to expand RPATH.
 if arch == "Darwin":
   env["RPATHPREFIX"] = "-Wl,-rpath,"
@@ -251,7 +253,7 @@ else:
   envNanobind["LINKFLAGS"] = ["-pthread", "-shared"]
 Export('envNanobind')
 
-Export('env', 'arch', 'acados', 'ffmpeg_libs', 'device', 'build_gui')
+Export('env', 'arch', 'acados', 'capnproto', 'ffmpeg_libs', 'device', 'build_gui')
 
 # Setup cache dir
 cache_dir = '/data/scons_cache' if arch in ("comma_arm64", "larch64") else '/tmp/scons_cache'

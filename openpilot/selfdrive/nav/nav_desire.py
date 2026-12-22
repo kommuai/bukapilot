@@ -8,7 +8,6 @@ from openpilot.common.swaglog import cloudlog
 from numpy import interp
 
 _last_logged_nav_desire: str | None = None
-_last_logged_nav_gate: tuple | None = None
 
 LaneChangeDirection = log.LaneChangeDirection
 TURN_IMMINENT_V = [0.0, 5.0, 10.0]
@@ -66,23 +65,6 @@ def _log_nav_desire(desire: log.Desire, *, modifier: str = "", maneuver_distance
   _last_logged_nav_desire = None if name == "none" else name
 
 
-def _log_nav_gate(modifier: str, reason: str, carstate, lateral_active: bool, maneuver_distance: float) -> None:
-  global _last_logged_nav_gate
-  key = (modifier, reason, bool(lateral_active), bool(carstate.leftBlinker), bool(carstate.rightBlinker),
-         bool(carstate.leftBlindspot), bool(carstate.rightBlindspot), bool(carstate.steeringPressed),
-         bool(carstate.standstill), round(_number(carstate.vEgo), 1))
-  if key == _last_logged_nav_gate:
-    return
-  _last_logged_nav_gate = key
-  cloudlog.warning(
-    f"nav_gate modifier={modifier or 'none'} reason={reason} dist_m={_number(maneuver_distance):.0f} "
-    f"v_ego={_number(carstate.vEgo):.1f} blinkers={int(bool(carstate.leftBlinker))}/"
-    f"{int(bool(carstate.rightBlinker))} blindspots={int(bool(carstate.leftBlindspot))}/"
-    f"{int(bool(carstate.rightBlindspot))} steering={int(bool(carstate.steeringPressed))} "
-    f"standstill={int(bool(carstate.standstill))} lateral={int(bool(lateral_active))}"
-  )
-
-
 def _nav_context(carstate, lateral_active: bool):
   params = Params()
   if not params.get_bool("NavDesiresAllowed") or not lateral_active:
@@ -126,7 +108,6 @@ def navigation_desire(carstate, lateral_active: bool) -> log.Desire:
   params = Params()
   ctx = _nav_context(carstate, lateral_active)
   if ctx is None:
-    _log_nav_gate("", "unavailable", carstate, lateral_active, 0.0)
     _log_nav_desire(log.Desire.none)
     return log.Desire.none
   state, modifier, maneuver_distance = ctx
@@ -134,59 +115,47 @@ def navigation_desire(carstate, lateral_active: bool) -> log.Desire:
   lane_pos = params.get_bool("NavLanePositioningAllowed")
   if modifier == "slightLeft":
     if not lane_pos:
-      _log_nav_gate(modifier, "lane_positioning_disabled", carstate, lateral_active, maneuver_distance)
       _log_nav_desire(log.Desire.none)
       return log.Desire.none
     if carstate.rightBlinker or carstate.leftBlindspot:
-      _log_nav_gate(modifier, "lane_position_safety", carstate, lateral_active, maneuver_distance)
       _log_nav_desire(log.Desire.none)
       return log.Desire.none
     if carstate.steeringPressed and carstate.steeringTorque > 0:
       _log_nav_desire(log.Desire.keepLeft, modifier=modifier, maneuver_distance=maneuver_distance, v_ego=carstate.vEgo)
       return log.Desire.keepLeft
-    _log_nav_gate(modifier, "steering_confirmation", carstate, lateral_active, maneuver_distance)
     _log_nav_desire(log.Desire.none)
     return log.Desire.none
   if modifier == "slightRight":
     if not lane_pos:
-      _log_nav_gate(modifier, "lane_positioning_disabled", carstate, lateral_active, maneuver_distance)
       _log_nav_desire(log.Desire.none)
       return log.Desire.none
     if carstate.leftBlinker or carstate.rightBlindspot:
-      _log_nav_gate(modifier, "lane_position_safety", carstate, lateral_active, maneuver_distance)
       _log_nav_desire(log.Desire.none)
       return log.Desire.none
     if carstate.steeringPressed and carstate.steeringTorque < 0:
       _log_nav_desire(log.Desire.keepRight, modifier=modifier, maneuver_distance=maneuver_distance, v_ego=carstate.vEgo)
       return log.Desire.keepRight
-    _log_nav_gate(modifier, "steering_confirmation", carstate, lateral_active, maneuver_distance)
     _log_nav_desire(log.Desire.none)
     return log.Desire.none
   if modifier in ("left", "sharpLeft"):
     if (not carstate.leftBlinker or carstate.rightBlinker or carstate.leftBlindspot or carstate.standstill):
-      _log_nav_gate(modifier, "turn_safety", carstate, lateral_active, maneuver_distance)
       _log_nav_desire(log.Desire.none)
       return log.Desire.none
     if carstate.vEgo >= LANE_CHANGE_SPEED_MIN:
-      _log_nav_gate(modifier, "speed", carstate, lateral_active, maneuver_distance)
       _log_nav_desire(log.Desire.none)
       return log.Desire.none
     if maneuver_distance <= float(interp(carstate.vEgo, TURN_IMMINENT_V, TURN_IMMINENT_D)):
       _log_nav_desire(log.Desire.turnLeft, modifier=modifier, maneuver_distance=maneuver_distance, v_ego=carstate.vEgo)
       return log.Desire.turnLeft
-    _log_nav_gate(modifier, "not_imminent", carstate, lateral_active, maneuver_distance)
   if modifier in ("right", "sharpRight"):
     if (not carstate.rightBlinker or carstate.leftBlinker or carstate.rightBlindspot or carstate.standstill):
-      _log_nav_gate(modifier, "turn_safety", carstate, lateral_active, maneuver_distance)
       _log_nav_desire(log.Desire.none)
       return log.Desire.none
     if carstate.vEgo >= LANE_CHANGE_SPEED_MIN:
-      _log_nav_gate(modifier, "speed", carstate, lateral_active, maneuver_distance)
       _log_nav_desire(log.Desire.none)
       return log.Desire.none
     if maneuver_distance <= float(interp(carstate.vEgo, TURN_IMMINENT_V, TURN_IMMINENT_D)):
       _log_nav_desire(log.Desire.turnRight, modifier=modifier, maneuver_distance=maneuver_distance, v_ego=carstate.vEgo)
       return log.Desire.turnRight
-    _log_nav_gate(modifier, "not_imminent", carstate, lateral_active, maneuver_distance)
   _log_nav_desire(log.Desire.none)
   return log.Desire.none

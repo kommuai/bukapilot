@@ -74,7 +74,7 @@ def manager_init() -> None:
   Features().validate_and_clean_features()
 
   # set dongle id
-  reg_res = register(show_spinner=True)
+  reg_res = register(show_spinner=not KA2)
   if reg_res:
     dongle_id = reg_res
   else:
@@ -231,8 +231,9 @@ if __name__ == "__main__":
     # Show last 3 lines of traceback
     error = traceback.format_exc(-3)
     error = "Manager failed to start\n\n" + error
-    with TextWindow(error) as t:
-      t.wait_for_exit()
+    if not KA2:
+      with TextWindow(error) as t:
+        t.wait_for_exit()
 
     raise
 

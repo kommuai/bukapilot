@@ -28,6 +28,7 @@ dependencies = [
   "psutil",       # Kommu appbridge Wi-Fi/video services
   # core
   "scons",
+  "nanobind >=2.0", # SConstruct native build bindings
   "pycapnp==2.1.0",  # 2.2 introduces a memory leak due to cyclic references
   "numpy >=2.0",
   # vendored native dependencies
