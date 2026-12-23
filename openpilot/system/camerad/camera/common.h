@@ -92,8 +92,5 @@ typedef void (*process_thread_cb)(MultiCameraState *cameras, CameraState *cs);
 void *processing_thread(MultiCameraState *cameras, CameraState *cs, process_thread_cb callback);
 std::thread start_process_thread(MultiCameraState *cameras, CameraState *cs, process_thread_cb callback);
 void fill_frame_data(cereal::FrameData::Builder &framed, const FrameMetadata &frame_data);
-void start_thumbnail_worker(PubMaster *pm);
-void stop_thumbnail_worker();
-void enqueue_thumbnail(const CameraBuf *buf);
 
 extern ExitHandler do_exit;

@@ -1,7 +1,6 @@
 #include "system/camerad/camera/common.h"
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <chrono>
 #include <cstring>
@@ -9,12 +8,6 @@
 #include <string>
 #include <vector>
 
-#include <jpeglib.h>
-#ifndef RK3588
-#include "third_party/libyuv/include/libyuv.h"
-#endif
-#include "rga/rga.h"
-#include "rga/im2d.h"
 
 #include "cereal/messaging/messaging.h"
 #include "common/clutil.h"
@@ -27,35 +20,6 @@ uint64_t monotonic_time_ns() {
   struct timespec ts = {};
   clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
   return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
-}
-
-struct ThumbnailJob {
-  static constexpr int kWidth = 480;
-  static constexpr int kHeight = 240;
-
-  uint32_t frame_id = 0;
-  uint64_t timestamp_eof = 0;
-  int width = 0;
-  int height = 0;
-  int stride = 0;
-  std::vector<uint8_t> nv12;
-  std::vector<uint8_t> resized_nv12;
-  std::vector<uint8_t> y_plane;
-  std::vector<uint8_t> u_plane;
-  std::vector<uint8_t> v_plane;
-};
-
-static void publish_thumbnail(PubMaster *pm, ThumbnailJob &job);
-
-static bool resize_nv12_with_rga(const uint8_t *src_nv12, int src_w, int src_h, int src_stride,
-                                 uint8_t *dst_nv12, int dst_w, int dst_h, int dst_stride) {
-  (void)src_stride;
-  (void)dst_stride;
-  if (!src_nv12 || !dst_nv12) return false;
-  rga_buffer_t src = wrapbuffer_virtualaddr(const_cast<uint8_t *>(src_nv12), src_w, src_h, RK_FORMAT_YCbCr_420_SP);
-  rga_buffer_t dst = wrapbuffer_virtualaddr(dst_nv12, dst_w, dst_h, RK_FORMAT_YCbCr_420_SP);
-  int ret = imresize(src, dst, (double)dst_w / src_w, (double)dst_h / src_h, IM_SYNC);
-  return ret >= 0;
 }
 
 void CameraBuf::init(VisionIpcServer *v, int frame_cnt, VisionStreamType type) {
@@ -206,146 +170,6 @@ float calculate_exposure_value(const uint8_t *pixels, int stride, Rect ae_xywh, 
   return lum_med / 256.0;
 }
 
-class ThumbnailWorker {
-public:
-  static constexpr size_t kQueueDepth = 2;
-  static constexpr size_t kSlotCount = kQueueDepth + 1;
-
-  void start(PubMaster *pm_) {
-    std::lock_guard lk(mtx);
-    pm = pm_;
-    if (running) return;
-    slot_state.fill(SlotState::Free);
-    ready_head = 0;
-    ready_count = 0;
-    running = true;
-    worker = std::thread(&ThumbnailWorker::run, this);
-  }
-
-  void stop() {
-    {
-      std::lock_guard lk(mtx);
-      running = false;
-      pm = nullptr;
-    }
-    cv.notify_all();
-    if (worker.joinable()) {
-      worker.join();
-    }
-  }
-
-  void enqueue(const CameraBuf *buf) {
-    if (!buf || !buf->cur_yuv_buf) return;
-    const VisionBuf *vb = buf->cur_yuv_buf;
-    if (!vb->y || !vb->uv) return;
-
-    int slot = -1;
-    {
-      std::lock_guard lk(mtx);
-      if (!running || pm == nullptr) return;
-      if (ready_count == kQueueDepth) {
-        const int dropped_slot = pop_ready();
-        slot_state[dropped_slot] = SlotState::Free;
-      }
-      for (size_t i = 0; i < kSlotCount; ++i) {
-        if (slot_state[i] == SlotState::Free) {
-          slot = (int)i;
-          slot_state[i] = SlotState::Filling;
-          break;
-        }
-      }
-      if (slot < 0) return;
-    }
-
-    ThumbnailJob &job = jobs[slot];
-    job.frame_id = buf->cur_frame_data.frame_id;
-    job.timestamp_eof = buf->cur_frame_data.timestamp_eof;
-    job.width = (int)vb->width;
-    job.height = (int)vb->height;
-    job.stride = (int)vb->stride;
-    // Keep stride-aware backing so SIMD path can safely read padded rows.
-    const size_t nv12_bytes = (size_t)job.stride * job.height * 3 / 2;
-    if (job.nv12.size() != nv12_bytes) job.nv12.resize(nv12_bytes);
-    memcpy(job.nv12.data(), vb->addr, job.nv12.size());
-
-    {
-      std::lock_guard lk(mtx);
-      if (!running || pm == nullptr) {
-        slot_state[slot] = SlotState::Free;
-        return;
-      }
-      slot_state[slot] = SlotState::Ready;
-      push_ready(slot);
-    }
-    cv.notify_one();
-  }
-
-private:
-  enum class SlotState { Free, Filling, Ready, Processing };
-
-  void push_ready(int slot) {
-    ready_queue[(ready_head + ready_count) % kQueueDepth] = slot;
-    ++ready_count;
-  }
-
-  int pop_ready() {
-    const int slot = ready_queue[ready_head];
-    ready_head = (ready_head + 1) % kQueueDepth;
-    --ready_count;
-    return slot;
-  }
-
-  void run() {
-    util::set_thread_name("CamThumbnail");
-    while (true) {
-      int slot = -1;
-      PubMaster *local_pm = nullptr;
-      {
-        std::unique_lock lk(mtx);
-        cv.wait(lk, [this] { return !running || ready_count != 0; });
-        if (!running && ready_count == 0) {
-          return;
-        }
-        slot = pop_ready();
-        slot_state[slot] = SlotState::Processing;
-        local_pm = pm;
-      }
-      if (local_pm != nullptr) {
-        publish_thumbnail(local_pm, jobs[slot]);
-      }
-      {
-        std::lock_guard lk(mtx);
-        slot_state[slot] = SlotState::Free;
-      }
-    }
-  }
-
-  std::mutex mtx;
-  std::condition_variable cv;
-  std::array<ThumbnailJob, kSlotCount> jobs;
-  std::array<SlotState, kSlotCount> slot_state = {};
-  std::array<int, kQueueDepth> ready_queue = {};
-  size_t ready_head = 0;
-  size_t ready_count = 0;
-  std::thread worker;
-  PubMaster *pm = nullptr;
-  bool running = false;
-};
-
-static ThumbnailWorker g_thumbnail_worker;
-
-void start_thumbnail_worker(PubMaster *pm) {
-  g_thumbnail_worker.start(pm);
-}
-
-void stop_thumbnail_worker() {
-  g_thumbnail_worker.stop();
-}
-
-void enqueue_thumbnail(const CameraBuf *buf) {
-  g_thumbnail_worker.enqueue(buf);
-}
-
 void *processing_thread(MultiCameraState *cameras, CameraState *cs, process_thread_cb callback) {
   const char *thread_name = nullptr;
   if (cs == &cameras->road_cam) {
@@ -357,7 +181,6 @@ void *processing_thread(MultiCameraState *cameras, CameraState *cs, process_thre
   }
   util::set_thread_name(thread_name);
 
-  uint32_t cnt = 0;
   while (!do_exit) {
     if (!cs->buf.acquire()) continue;
 
@@ -371,117 +194,15 @@ void *processing_thread(MultiCameraState *cameras, CameraState *cs, process_thre
 
     callback(cameras, cs);
 
-    if (cs == &(cameras->road_cam) && cameras->pm && cnt % 100 == 3) {
-      enqueue_thumbnail(&(cs->buf));
-    }
     if (cs->ka2) cs->ka2->wait_for_ae(buf_idx);
     cs->finish_frame_processing(buf_idx, cs->buf.cur_frame_data.frame_id,
                                 cs->buf.cur_frame_data.lease_generation);
-    ++cnt;
   }
   return NULL;
 }
 
 std::thread start_process_thread(MultiCameraState *cameras, CameraState *cs, process_thread_cb callback) {
   return std::thread(processing_thread, cameras, cs, callback);
-}
-
-// Publish road camera thumbnail for app preview (same format as loggerd's JpegEncoder)
-static void publish_thumbnail(PubMaster *pm, ThumbnailJob &job) {
-  if (!pm || job.nv12.empty()) return;
-  constexpr int tw = ThumbnailJob::kWidth;
-  constexpr int th = ThumbnailJob::kHeight;
-  const int w = job.width, h = job.height, stride = job.stride;
-  if (w < tw || h < th) return;
-
-  // RGA-only path: resize NV12 to thumbnail, then convert thumbnail NV12 -> I420.
-  const size_t thumb_nv12_size = (size_t)tw * th * 3 / 2;
-  if (job.resized_nv12.size() != thumb_nv12_size) job.resized_nv12.resize(thumb_nv12_size);
-  if (!resize_nv12_with_rga(job.nv12.data(), w, h, stride, job.resized_nv12.data(), tw, th, tw)) {
-    static bool rga_warned = false;
-    if (!rga_warned) {
-      rga_warned = true;
-      LOGW("thumbnail RGA resize failed; dropping thumbnail frame");
-    }
-    return;
-  }
-
-  const size_t y_size = (size_t)tw * ((th + 15) & ~15);
-  const size_t uv_size = y_size / 4;
-  if (job.y_plane.size() != y_size) job.y_plane.resize(y_size);
-  if (job.u_plane.size() != uv_size) job.u_plane.resize(uv_size);
-  if (job.v_plane.size() != uv_size) job.v_plane.resize(uv_size);
-  const uint8_t *ty = job.resized_nv12.data();
-  const uint8_t *tuv = ty + (size_t)tw * th;
-#ifdef RK3588
-  for (int row = 0; row < th; row++) {
-    memcpy(job.y_plane.data() + row * tw, ty + row * tw, tw);
-  }
-  for (int row = 0; row < th / 2; row++) {
-    for (int col = 0; col < tw / 2; col++) {
-      job.u_plane[(size_t)row * (tw / 2) + col] = tuv[row * tw + col * 2];
-      job.v_plane[(size_t)row * (tw / 2) + col] = tuv[row * tw + col * 2 + 1];
-    }
-  }
-#else
-  int cvt_small = libyuv::NV12ToI420(ty, tw,
-                                     tuv, tw,
-                                     job.y_plane.data(), tw,
-                                     job.u_plane.data(), tw / 2,
-                                     job.v_plane.data(), tw / 2,
-                                     tw, th);
-  if (cvt_small != 0) return;
-#endif
-
-  unsigned char *out_buffer = nullptr;
-  unsigned long out_size = 0;
-  {
-    struct jpeg_compress_struct cinfo;
-    struct jpeg_error_mgr jerr;
-    cinfo.err = jpeg_std_error(&jerr);
-    jpeg_create_compress(&cinfo);
-    jpeg_mem_dest(&cinfo, &out_buffer, &out_size);
-
-    cinfo.image_width = tw;
-    cinfo.image_height = th;
-    cinfo.input_components = 3;
-    jpeg_set_defaults(&cinfo);
-    jpeg_set_colorspace(&cinfo, JCS_YCbCr);
-    cinfo.comp_info[0].h_samp_factor = 2;
-    cinfo.comp_info[0].v_samp_factor = 2;
-    cinfo.comp_info[1].h_samp_factor = 1;
-    cinfo.comp_info[1].v_samp_factor = 1;
-    cinfo.comp_info[2].h_samp_factor = 1;
-    cinfo.comp_info[2].v_samp_factor = 1;
-    cinfo.raw_data_in = TRUE;
-    jpeg_set_quality(&cinfo, 50, TRUE);
-    jpeg_start_compress(&cinfo, TRUE);
-
-    JSAMPROW y_rows[16], u_rows[8], v_rows[8];
-    JSAMPARRAY planes[3] = {y_rows, u_rows, v_rows};
-    for (int line = 0; line < th; line += 16) {
-      for (int i = 0; i < 16; i++) {
-        y_rows[i] = job.y_plane.data() + (line + i) * tw;
-        if (i % 2 == 0) {
-          int off = (tw / 2) * ((line + i) / 2);
-          u_rows[i / 2] = job.u_plane.data() + off;
-          v_rows[i / 2] = job.v_plane.data() + off;
-        }
-      }
-      jpeg_write_raw_data(&cinfo, planes, 16);
-    }
-    jpeg_finish_compress(&cinfo);
-    jpeg_destroy_compress(&cinfo);
-  }
-
-  MessageBuilder msg;
-  auto ev = msg.initEvent().initThumbnail();
-  ev.setFrameId(job.frame_id);
-  ev.setTimestampEof(job.timestamp_eof);
-  ev.setThumbnail(kj::arrayPtr(reinterpret_cast<const uint8_t *>(out_buffer), out_size));
-  pm->send("thumbnail", msg);
-
-  free(out_buffer);
 }
 
 void camerad_thread() {
@@ -529,7 +250,6 @@ void camerad_thread() {
       return;
     }
     cameras_init(&vipc_server, &cameras);
-    start_thumbnail_worker(cameras.pm);
 
     vipc_server.start_listener();
 

@@ -366,7 +366,7 @@ void cameras_init(VisionIpcServer *v, MultiCameraState *s) {
   s->driver_cam.camera_init(v, VISION_STREAM_CABIN);
   s->road_cam.camera_init(v, VISION_STREAM_NARROW_ROAD);
   s->wide_road_cam.camera_init(v, VISION_STREAM_WIDE_ROAD);
-  s->pm = new PubMaster({"narrowRoadCameraState", "cabinCameraState", "wideRoadCameraState", "thumbnail"});
+  s->pm = new PubMaster({"narrowRoadCameraState", "cabinCameraState", "wideRoadCameraState"});
 }
 
 bool cameras_open(MultiCameraState *s) {
@@ -480,7 +480,6 @@ void cameras_run(MultiCameraState *s) {
     do_exit = true;
     lease_server.stop();
     if (s->vipc_server) s->vipc_server->stop_listener();
-    stop_thumbnail_worker();
     cameras_close(s);
     return;
   }
@@ -523,6 +522,5 @@ void cameras_run(MultiCameraState *s) {
   for (auto &t : threads) t.join();
   lease_server.stop();
   if (s->vipc_server) s->vipc_server->stop_listener();
-  stop_thumbnail_worker();
   cameras_close(s);
 }
