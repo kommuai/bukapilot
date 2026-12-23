@@ -29,6 +29,7 @@ from openpilot.selfdrive.nav.navigationd_policy import nav_location_sources_matc
 import json
 from openpilot.common.hardware import HARDWARE
 from opendbc.car.car_helpers import interface_names
+from opendbc.car.values import PLATFORMS
 from openpilot.common.features import Features
 from openpilot.selfdrive.appbridged.ble_helper import BLEBridge, ChunkReceiver
 from openpilot.selfdrive.appbridged.hardware_helper import HardwareHelper
@@ -235,7 +236,13 @@ UPDATE_PROCESS = "system.updated.updated"
 features = Features()
 
 # Call functions with cached values only once
-SUPPORTED_CARS = sorted(model for models in interface_names.values() for model in models)
+SUPPORTED_CARS = sorted(
+  doc.name
+  for models in interface_names.values()
+  for model in models
+  for doc in PLATFORMS[model].config.car_docs
+  if getattr(doc, "name", None)
+)
 GIT_COMMIT = get_commit()[:7]
 CUR_VERSION = get_version()
 OS_VERSION = HARDWARE.get_os_version()
@@ -315,12 +322,41 @@ def do_reboot(state):
 
 
 def update_dict_from_sm(target_dict, sm_subset, keys):
-  try:
-    c = sm_subset.to_dict()
-    for k in keys:
+  c = sm_subset.to_dict()
+  for k in keys:
+    if k in c:
       target_dict[k] = c[k]
-  except KeyError:
-    pass
+    elif k == "experimentalMode":
+      deprecated = c.get("deprecated")
+      if isinstance(deprecated, dict) and k in deprecated:
+        target_dict[k] = deprecated[k]
+
+def update_visualisation_speed_fields(target_dict, car_state):
+  def finite_float(value):
+    try:
+      value = float(value)
+    except (TypeError, ValueError, OverflowError):
+      return None
+    return value if math.isfinite(value) else None
+
+  # vEgoCluster and vEgo are both m/s. Match the HUD fallback if a car port
+  # does not provide a cluster speed.
+  v_ego_cluster = finite_float(getattr(car_state, "vEgoCluster", None))
+  if v_ego_cluster is None or v_ego_cluster == 0.0:
+    v_ego_cluster = finite_float(getattr(car_state, "vEgo", None))
+  if v_ego_cluster is not None:
+    target_dict["vEgoCluster"] = max(0.0, v_ego_cluster)
+
+  # carState.vCruiseCluster is already in kph. Older messages may only have
+  # cruiseState.speedCluster, which is m/s.
+  v_cruise_cluster = finite_float(getattr(car_state, "vCruiseCluster", None))
+  if v_cruise_cluster is None or v_cruise_cluster == 0.0:
+    cruise_state = getattr(car_state, "cruiseState", None)
+    speed_cluster = finite_float(getattr(cruise_state, "speedCluster", None))
+    if speed_cluster is not None:
+      v_cruise_cluster = speed_cluster * CV.MS_TO_KPH
+  if v_cruise_cluster is not None:
+    target_dict["vCruiseCluster"] = v_cruise_cluster
 
 def extract_lead(r, k):
   return {'s': r[k]['status'], 'd': r[k]['dRel'], 'y': r[k]['yRel']} if k in r else {}
@@ -753,9 +789,11 @@ class AppBridge:
       data["t"] = extract_lead(rd, "leadTwo")
       update_dict_from_sm(data, sm["driverMonitoringState"], ["isActiveMode"])
       data["h"] = sm["extrinsicsCalibration"].to_dict().get("height", [None])[0]
-      update_dict_from_sm(data, (car_state := sm["carState"]), ["vEgoCluster"])
-      update_dict_from_sm(data, car_state.cruiseState, ["speedCluster"])
-      data["vCruiseCluster"] = data.pop("speedCluster") * CV.MS_TO_KPH  # Device field is in m/s.
+    except Exception:
+      pass
+    try:
+      if sm.valid.get("carState"):
+        update_visualisation_speed_fields(data, sm["carState"])
     except Exception:
       pass
     if sm.valid.get('controlsState'):
