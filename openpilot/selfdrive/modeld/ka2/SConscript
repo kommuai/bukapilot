@@ -1,0 +1,7 @@
+Import('env', 'arch', 'device')
+
+if device == 'KA2':
+  kenv = env.Clone()
+  kenv['CXXFLAGS'] = [f for f in kenv['CXXFLAGS'] if f != '-Werror'] + ['-O3', '-mcpu=cortex-a76', '-ffp-contract=off']
+  kenv.Append(LIBPATH=['/usr/lib'])
+  kenv.SharedLibrary('librknn_runner', ['rknn_runner.cc', 'warp_nv12.cc'], LIBS=['rknnrt'], SHLIBPREFIX='')

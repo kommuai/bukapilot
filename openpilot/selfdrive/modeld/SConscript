@@ -90,6 +90,7 @@ if device == 'KA2':
   rknn_rpath = ["/usr/local/lib", "/system/vendor/lib64", "/usr/lib/aarch64-linux-gnu"]
   for name in ('rknnmodel', 'driving_rknnmodel', 'dmonitoring_rknnmodel'):
     lenv.Library(name, [f'runners/{name}.cc'], LIBS=['rknnrt'], RPATH=rknn_rpath)
+  SConscript(['ka2/SConscript'], exports={'env': lenv, 'arch': arch, 'device': device})
 
 if not ka2_skip_tinygrad and driving_onnx_ok and dm_onnx_ok:
   model_w, model_h = MEDMODEL_INPUT_SIZE

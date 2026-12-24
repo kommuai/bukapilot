@@ -350,7 +350,14 @@ def main(demo=False):
     else:
       params.put_bool("ChestnutActive", model is not None)
 
-  small_model = ModelState(cam_w, cam_h, False) if model is None or CHESTNUT else None
+  small_model = None
+  if model is None or CHESTNUT:
+    if KA2 and os.getenv("KA2_RKNN_ENABLE", "0").strip() == "1":
+      from openpilot.selfdrive.modeld.ka2.npu_model import ModelStateKA2
+      cloudlog.warning("using KA2 split RKNN driving runner")
+      small_model = ModelStateKA2(cam_w, cam_h, False)
+    else:
+      small_model = ModelState(cam_w, cam_h, False)
   if model is None:
     model = small_model
   assert model is not None

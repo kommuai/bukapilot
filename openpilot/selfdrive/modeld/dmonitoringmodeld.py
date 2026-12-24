@@ -28,6 +28,8 @@ DMONITORING_RKNN_PATH = MODELS_DIR / 'dmonitoring_model.rknn'
 
 def _use_rknn_dmonitoring() -> bool:
   """Select the optional RKNN backend on KA2, with an explicit override."""
+  if KA2:
+    return os.getenv("KA2_RKNN_ENABLE", "0").strip() == "1"
   if os.getenv('USE_RKNN', '').strip() == '0' or os.getenv('USE_RKNN_DM', '').strip() == '0':
     return False
   requested = os.getenv('DMONITORING_BACKEND', '').lower()
@@ -210,7 +212,11 @@ def main():
   assert cam_w is not None and cam_h is not None
   cloudlog.warning(f"connected with buffer size: {vipc_client.buffer_len}")
 
-  if _use_rknn_dmonitoring():
+  if KA2 and _use_rknn_dmonitoring():
+    from openpilot.selfdrive.modeld.ka2.npu_model import DMonitoringStateKA2
+    cloudlog.warning("using KA2 CPU-warp/RKNN dmonitoring backend")
+    model = DMonitoringStateKA2(cam_w, cam_h)
+  elif _use_rknn_dmonitoring():
     cloudlog.warning("using RKNN dmonitoring backend")
     model = ModelStateRKNN(cam_w, cam_h)
   else:
