@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A small Git LFS client backed by a Hugging Face bucket."""
+"""Openpilot LFS client with GitLab-backed pushes and legacy Hugging Face reads."""
 
 import argparse
 import concurrent.futures
@@ -608,23 +608,13 @@ def upload(objects):
       raise RuntimeError(f"uploaded object {oid} is missing or has the wrong size")
 
 
-def pre_push(remote):
+def pre_push(remote, url=None):
   if os.environ.get("GIT_LFS_SKIP_PUSH", "").upper() in TRUE_VALUES:
     return
-  input_data = sys.stdin.buffer.read()
-  updates = (line.decode().split() for line in input_data.splitlines())
-  local_oids = [local_oid for _local_ref, local_oid, _remote_ref, _remote_oid in updates if local_oid != ZERO]
-  if not local_oids:
-    return
-  output = git("rev-list", "--objects", "--no-object-names", *local_oids, "--not", f"--remotes={remote}")
-  object_ids = output.decode().splitlines()
-  objects = [parsed for _oid, data in cat_small(object_ids) if (parsed := parse_pointer(data))]
-  try:
-    upload(objects)
-  except urllib.error.HTTPError as error:
-    if error.code not in (401, 403):
-      raise
-    sys.exit(f"lfs.py: uploading LFS objects to {BUCKET} needs a Hugging Face token with write access (hf auth login, or set HF_TOKEN)")
+  command = ["git", "lfs", "pre-push", remote]
+  if url:
+    command.append(url)
+  subprocess.run(command, stdin=sys.stdin.buffer, check=True)
 
 
 def main():
