@@ -35,6 +35,12 @@ def git(*args, stdin=None, check=True):
   return subprocess.run(["git", *args], input=stdin, capture_output=True, check=check).stdout
 
 
+def fetch_exclude():
+  # .lfsconfig disables stock Git LFS because this repo uses multiple object stores.
+  # The custom client should honor checkout-local excludes, not that repo setting.
+  return git("config", "--local", "--get", "lfs.fetchexclude", check=False).decode().strip()
+
+
 ROOT, GIT_DIR = map(Path, git("rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir").decode().splitlines())
 STORE = GIT_DIR / "lfs" / "objects"
 LFS_MEDIA_TYPE = "application/vnd.git-lfs+json"
@@ -410,7 +416,7 @@ def write_packets(source):
 
 
 def filter_process():
-  exclude = git("config", "--get", "lfs.fetchexclude", check=False).decode().strip()
+  exclude = fetch_exclude()
   list(read_packets(sys.stdin.buffer))
   write_packets((b"git-filter-server\n", b"version=2\n"))
   capabilities = {line.rstrip(b"\n") for line in read_packets(sys.stdin.buffer)}
@@ -517,7 +523,7 @@ def pull(exclude=None):
   install()
   found = pointers_for_index()
   if exclude is None:
-    exclude = git("config", "--get", "lfs.fetchexclude", check=False).decode().strip()
+    exclude = fetch_exclude()
   if exclude:
     found = {obj: kept for obj, paths in found.items() if (kept := [path for path in paths if not excluded(path, exclude)])}
   parallel(download_one, found)
