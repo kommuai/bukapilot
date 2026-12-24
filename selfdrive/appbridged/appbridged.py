@@ -27,6 +27,7 @@ from openpilot.selfdrive.selfdrived.events import ET
 from openpilot.selfdrive.appbridged.nav_route_transfer import NavRouteTransfer, ROUTE_TRANSFER_IDLE_TIMEOUT_SECONDS
 from openpilot.selfdrive.nav.navigationd_policy import (
   make_nav_route_failure, nav_location_sources_match, parse_nav_route_failure, safe_nav_log_value,
+  should_keep_installed_route,
 )
 import json
 from openpilot.system.hardware import HARDWARE
@@ -1343,7 +1344,9 @@ class AppBridge:
       request = _nav_json_param(NAV_ROUTE_REQUEST_KEY, None)
       if not isinstance(request, dict) or not self._nav_route_transfer_matches_request(settings, request):
         cloudlog.warning(
-          f'appbridged navRouteTransfer stale_part request={request_id or "none"} transfer={transfer_id or "none"}'
+          f'appbridged navRouteTransfer stale_part request={request_id or "none"} '
+          f'transfer={transfer_id or "none"} part={settings.get("partIndex", -1)} '
+          f'source={settings.get("sourceMode") or "none"} dest={settings.get("destKey") or "none"}'
         )
         return
       if is_offroad or params.get_bool('IsOffroad'):
@@ -1370,6 +1373,9 @@ class AppBridge:
           params.put(NAV_ROUTE_REQUEST_KEY, json.dumps(request, separators=(',', ':')))
       if result.get('complete'):
         route_bytes = result['routeBytes']
+        transfer_started_at = request.get('transferStartedAtMonotonic')
+        if type(transfer_started_at) not in (int, float):
+          transfer_started_at = result.get('startedAt', monotonic())
         completed = {
           'requestId': request_id,
           'transferId': transfer_id,
@@ -1383,12 +1389,15 @@ class AppBridge:
           'candidateRoutes': request.get('candidateRoutes'),
           'receivedParts': result['receivedParts'],
           'totalBytes': result['totalBytes'],
+          'elapsedMs': int(max(0.0, monotonic() - transfer_started_at) * 1000),
         }
       elif result['receivedParts'] == 1 or result['receivedParts'] % 8 == 0:
+        elapsed_ms = int(max(0.0, monotonic() - result['startedAt']) * 1000)
         cloudlog.warning(
           f'appbridged navRouteTransfer progress request={request_id} transfer={transfer_id} '
+          f'part={settings.get("partIndex", -1)} duplicate={int(bool(result.get("duplicate")))} '
           f'parts={result["receivedParts"]}/{result["partCount"]} '
-          f'bytes={result["receivedBytes"]}/{result["totalBytes"]}'
+          f'bytes={result["receivedBytes"]}/{result["totalBytes"]} elapsed_ms={elapsed_ms}'
         )
 
     if route_bytes is None or completed is None:
@@ -1396,7 +1405,8 @@ class AppBridge:
     cloudlog.warning(
       f'appbridged navRouteTransfer complete request={request_id} transfer={transfer_id} '
       f'parts={completed["receivedParts"]} bytes={completed["totalBytes"]} '
-      f'dest={completed["destKey"]} stop_version={completed.get("stopVersion")} '
+      f'elapsed_ms={completed["elapsedMs"]} dest={completed["destKey"]} '
+      f'stop_version={completed.get("stopVersion")} '
       f'candidate_set={str(completed.get("candidateSetId") or "")[:36]}'
     )
     self._apply_nav_route_response({**completed, 'routePayloadUtf8': route_bytes}, is_offroad)
@@ -2500,16 +2510,29 @@ class AppBridge:
       self._nav_route_transfer.clear()
       self._nav_route_select_transfer.clear()
       self._nav_route_select_transfer_context = None
+      has_navigation = bool(read_stop_list(params) or _nav_dest_key_from_params(params))
+      keep_installed_route = should_keep_installed_route(
+        params.get_bool('NavHasRoute'), bool(params.get('NavRouteData')), has_navigation,
+      )
       for key in (
-        NAV_ROUTE_REQUEST_KEY, NAV_ROUTE_FAILURE_KEY, 'NavRouteData', 'NavInstructionState',
-        'NavDestinationWaypoints', 'NavRouteCandidateContext', 'NavRouteInstalledRouteId',
+        NAV_ROUTE_REQUEST_KEY, NAV_ROUTE_FAILURE_KEY, 'NavRouteCandidateContext',
         'NavRouteSelectEnvelope', 'NavRouteSelectAck', 'NavRouteSelectAcceptedAck',
       ):
         params.remove(key)
-      has_navigation = bool(read_stop_list(params) or _nav_dest_key_from_params(params))
-      params.put_bool('NavHasRoute', False)
-      params.put_bool('NavRerouteNeeded', has_navigation)
-      params.put(NAV_STATUS_KEY, 'route_pending' if has_navigation else 'idle')
+      if not keep_installed_route:
+        for key in ('NavRouteData', 'NavInstructionState', 'NavDestinationWaypoints', 'NavRouteInstalledRouteId'):
+          params.remove(key)
+      # A location-source handoff does not invalidate an installed route.
+      # navigationd can keep guidance and request a reroute if the new fix is off-route.
+      needs_route = has_navigation and not keep_installed_route
+      params.put_bool('NavHasRoute', keep_installed_route)
+      params.put_bool('NavRerouteNeeded', needs_route)
+      status = 'route_active' if keep_installed_route else ('route_pending' if needs_route else 'idle')
+      params.put(NAV_STATUS_KEY, status)
+      cloudlog.warning(
+        f'appbridged nav source_changed source={source} navigation={int(has_navigation)} '
+        f'kept_route={int(keep_installed_route)} reroute={int(needs_route)}'
+      )
 
   def apply_settings_message(self, message, state, cur_time, is_offroad):
     """Apply a valid assembled settings message immediately."""

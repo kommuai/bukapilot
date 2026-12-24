@@ -220,6 +220,15 @@ class MultipartTransferTests(unittest.TestCase):
 
 
 class LiveSelectionReplayTests(unittest.TestCase):
+  def test_location_source_handoff_does_not_delete_an_installed_route(self):
+    source = APPBRIDGED.read_text(encoding="utf-8")
+    start = source.index("def _apply_nav_location_source")
+    handoff = source[start:source.index("def apply_settings_message", start)]
+    self.assertIn("should_keep_installed_route", handoff)
+    self.assertIn("params.put_bool('NavHasRoute', keep_installed_route)", handoff)
+    self.assertIn("if not keep_installed_route", handoff)
+    self.assertIn("'NavRouteData'", handoff)
+
   def test_exact_latest_duplicate_is_ack_only_and_stale_conflicts_reject(self):
     navigationd_path = ROOT / "selfdrive/nav/navigationd.py"
     tree = ast.parse(navigationd_path.read_text(encoding="utf-8"))

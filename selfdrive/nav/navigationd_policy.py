@@ -111,3 +111,8 @@ def should_hold_stopped_position(source, last_source, has_position, has_timestam
 
 def should_wait_for_gps(location_valid, request_pending) -> bool:
   return not location_valid and not request_pending
+
+
+def should_keep_installed_route(has_route, has_route_data, has_navigation) -> bool:
+  """Keep valid route geometry while a GPS-source handoff requests a replacement."""
+  return bool(has_route and has_route_data and has_navigation)

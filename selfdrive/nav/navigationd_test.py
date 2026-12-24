@@ -4,7 +4,7 @@ from openpilot.selfdrive.nav.navigationd_policy import (
   has_persistent_nav_stops, route_failure_retry_ready,
   same_route_reroute_blocked, nav_location_sources_match, should_wait_for_gps,
   should_hold_stopped_position, safe_nav_log_value, make_nav_route_failure,
-  parse_nav_route_failure,
+  parse_nav_route_failure, should_keep_installed_route,
 )
 
 
@@ -88,6 +88,12 @@ class NavigationRecoveryTest(unittest.TestCase):
     self.assertFalse(should_wait_for_gps(False, True))
     self.assertTrue(should_wait_for_gps(False, False))
     self.assertFalse(should_wait_for_gps(True, False))
+
+  def test_location_source_handoff_keeps_only_a_valid_installed_route(self):
+    self.assertTrue(should_keep_installed_route(True, True, True))
+    self.assertFalse(should_keep_installed_route(False, True, True))
+    self.assertFalse(should_keep_installed_route(True, False, True))
+    self.assertFalse(should_keep_installed_route(True, True, False))
 
   def test_route_failure_retries_after_cooldown(self):
     self.assertFalse(route_failure_retry_ready(129.0, 130.0, 3))
