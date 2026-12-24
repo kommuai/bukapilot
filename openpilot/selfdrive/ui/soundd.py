@@ -3,6 +3,7 @@ import numpy as np
 import time
 import wave
 import os
+import re
 import subprocess
 
 
@@ -229,7 +230,9 @@ class Soundd:
     # reload sounddevice to reinitialize portaudio
     sd._terminate()
     sd._initialize()
-    return sd.OutputStream(channels=1, samplerate=SAMPLE_RATE, callback=self.callback, blocksize=SAMPLE_BUFFER)
+    device = micd.select_audio_device(sd, "output")
+    cloudlog.info(f"soundd: selected PortAudio output {device}: {sd.query_devices(device)['name']}")
+    return sd.OutputStream(device=device, channels=1, samplerate=SAMPLE_RATE, callback=self.callback, blocksize=SAMPLE_BUFFER)
 
   def soundd_thread(self):
     # sounddevice must be imported after forking processes
@@ -267,11 +270,36 @@ class Soundd:
         assert stream.active
 
 
+def set_ka2_mixer_volume():
+  try:
+    with open("/proc/asound/cards") as cards_file:
+      card_ids = [card_id.strip() for card_id in re.findall(r"^\s*\d+\s+\[([^\]]+)\]:", cards_file.read(), re.MULTILINE)]
+  except OSError as e:
+    cloudlog.warning(f"soundd: unable to inspect ALSA cards: {e}")
+    return
+
+  matching_cards = []
+  for card_id in card_ids:
+    result = subprocess.run(["amixer", "-c", card_id, "scontrols"], capture_output=True, text=True)
+    controls = set(re.findall(r"Simple mixer control '([^']+)'", result.stdout))
+    if {"PCM", "Speaker"}.issubset(controls):
+      matching_cards.append(card_id)
+
+  card_id = next((card for card in matching_cards if "es8388" in card.casefold()), matching_cards[0] if matching_cards else None)
+  if card_id is None:
+    cloudlog.warning("soundd: no ALSA card exposes both PCM and Speaker mixer controls")
+    return
+
+  for control, value in (("PCM", "100%"), ("Speaker", "on")):
+    result = subprocess.run(["amixer", "-c", card_id, "sset", control, value], capture_output=True, text=True)
+    if result.returncode != 0:
+      cloudlog.warning(f"soundd: failed to set {card_id} {control}: {result.stderr.strip()}")
+
+
 def main():
   s = Soundd()
   if HARDWARE.get_device_type() == "ka2":
-    subprocess.run(["amixer", "-c", "0", "sset", "PCM", "100%"], check=True)
-    subprocess.run(["amixer", "-c", "0", "sset", "Speaker", "on"], check=True)
+    set_ka2_mixer_volume()
   s.soundd_thread()
 
 

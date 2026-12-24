@@ -36,6 +36,31 @@ def patch_sounddevice(sd):
   sd._array = sounddevice_array
 
 
+def select_audio_device(sd, direction: str) -> int:
+  if direction not in ("input", "output"):
+    raise ValueError(f"Unsupported audio direction: {direction}")
+
+  channel_key = f"max_{direction}_channels"
+  devices = sd.query_devices()
+  candidates = [(i, device) for i, device in enumerate(devices) if device[channel_key] > 0]
+  if not candidates:
+    raise sd.PortAudioError(f"No PortAudio {direction} device available", -9999, None)
+
+  for index, device in candidates:
+    if "es8388" in device["name"].casefold():
+      return index
+
+  if direction == "output":
+    non_display = [(i, d) for i, d in candidates if "displayport" not in d["name"].casefold() and "rockchipdp" not in d["name"].casefold()]
+    if non_display:
+      return non_display[0][0]
+
+  default_index = sd.default.device[0 if direction == "input" else 1]
+  if default_index is not None and any(index == default_index for index, _ in candidates):
+    return default_index
+  return candidates[0][0]
+
+
 @cache
 def get_a_weighting_filter():
   # Calculate the A-weighting filter
@@ -124,11 +149,13 @@ class Mic:
     # reload sounddevice to reinitialize portaudio
     sd._terminate()
     sd._initialize()
+    device = select_audio_device(sd, "input")
+    cloudlog.info(f"micd: selected PortAudio input {device}: {sd.query_devices(device)['name']}")
     last_err = None
     for rate, blocksize in FALLBACK_RATES:
       try:
         self.stream_samplerate = rate
-        stream = sd.InputStream(channels=1, samplerate=rate, callback=self.callback, blocksize=blocksize)
+        stream = sd.InputStream(device=device, channels=1, samplerate=rate, callback=self.callback, blocksize=blocksize)
         if rate != SAMPLE_RATE:
           cloudlog.info(f"micd: opened at {rate} Hz (resampling to {SAMPLE_RATE} Hz)")
         return stream
