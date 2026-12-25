@@ -2,4 +2,3 @@
 	url = https://gitlab.com/iXcess/openpilot-lfs.git/info/lfs
 	pushurl = ssh://git@gitlab.com/iXcess/openpilot-lfs.git
 	locksverify = false
-	fetchexclude = *
