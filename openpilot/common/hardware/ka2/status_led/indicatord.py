@@ -151,6 +151,8 @@ class AlertLEDService:
                 self._last_msg_time_cs = now
                 active = bool(getattr(cs, "active", False))
                 alert_type = (getattr(cs, "alertType", "") or "")
+                alert_status = getattr(cs, "alertStatus", log.SelfdriveState.AlertStatus.normal)
+                alert_status = getattr(alert_status, "raw", alert_status)
 
                 # Personality toggle is informational; keep current LED state unchanged.
                 if alert_type.strip().lower() == "personalitychanged/warning":
@@ -158,7 +160,7 @@ class AlertLEDService:
                         print("[indicatord] personalityChanged/warning -> keep previous LED state", flush=False)
                     continue
 
-                color, mode, rate = self._classify_key(alert_type, active)
+                color, mode, rate = self._classify_key(alert_type, active, alert_status)
                 key = (color, mode, rate)
                 brightness = str(self._map_integ_to_brightness_inverse(self._last_integ))
                 desired: StateTuple = (color, mode, rate, brightness)
@@ -226,11 +228,12 @@ class AlertLEDService:
     #   GREEN solid:  enable (engage), active with no alert
     #   RED blink:    immediateDisable when active (critical take-over)
     #   RED solid:    immediateDisable when not active, critical permanent (malfunction, faulted, etc.)
-    #   ORANGE blink: softDisable, userDisable, warning (active or not)
-    #   ORANGE solid: noEntry, softDisable when not active, warning permanent (dashcam, etc.)
-    #   BLUE solid:   startup events, userDisable when not active, low-priority permanent, preEnable, overrides
+    #   ORANGE blink: active softDisable, or an actionable userPrompt while active
+    #   ORANGE solid: noEntry, inactive softDisable, normal-severity warnings
+    #   BLUE solid:   startup, userDisable, inactive override, preEnable, low-priority permanent
+    #   GREEN solid:  engaged state, including active lateral/longitudinal driver overrides
     #   YELLOW solid: not_running fallback (selfdriveState unavailable)
-    def _classify_key(self, alert_type: str, active: bool) -> Tuple[str, str, Optional[str]]:
+    def _classify_key(self, alert_type: str, active: bool, alert_status=None) -> Tuple[str, str, Optional[str]]:
         raw = (alert_type or "").strip()
         tl = raw.lower()
         parts = tl.split("/", 1)
@@ -241,13 +244,33 @@ class AlertLEDService:
             color, mode, rate = self.overrides[tl]
             return (color, mode, rate)
 
-        # Keep all startup alerts consistently blue (e.g. startup/noEntry, startup/permanent).
-        if "startup" in event_name:
-            return ("BLUE", "solid", None)
-
-        # engage (buttonEnable/enable, pcmEnable/enable) — always green, matches soundd engage.wav
+        # enable (buttonEnable/enable, pcmEnable/enable) stays green.
         if event_type == "enable":
             return ("GREEN", "solid", None)
+
+        # Use the current SelfdriveState severity fields for alerts whose event
+        # names or event types changed in newer alert definitions.
+        alert_status = getattr(alert_status, "raw", alert_status)
+        critical_status = getattr(log.SelfdriveState.AlertStatus.critical, "raw", log.SelfdriveState.AlertStatus.critical)
+        prompt_status = getattr(log.SelfdriveState.AlertStatus.userPrompt, "raw", log.SelfdriveState.AlertStatus.userPrompt)
+        if alert_status == critical_status:
+            return ("RED", "blink", "fast") if active else ("RED", "solid", None)
+
+        # An engaged override remains green; inactive overrides are informational.
+        if event_type in ("overridelateral", "overridelongitudinal"):
+            return ("GREEN", "solid", None) if active else ("BLUE", "solid", None)
+
+        # User-requested disengagement is intentional and should not keep blinking.
+        if event_type == "userdisable":
+            return ("BLUE", "solid", None)
+
+        # Only prompt-severity alerts blink orange while active.
+        if alert_status == prompt_status:
+            return ("ORANGE", "blink", "fast") if active else ("ORANGE", "solid", None)
+
+        # Startup information without prompt severity remains blue.
+        if "startup" in event_name:
+            return ("BLUE", "solid", None)
 
         # --- Active (openpilot engaged) ---
         if active:
@@ -256,7 +279,7 @@ class AlertLEDService:
             if event_type in ("softdisable", "userdisable"):
                 return ("ORANGE", "blink", "fast")
             if event_type == "warning":
-                return ("ORANGE", "blink", "fast")
+                return ("ORANGE", "solid", None)
             return ("GREEN", "solid", None)
 
         # --- Not active ---
@@ -265,7 +288,7 @@ class AlertLEDService:
         if event_type in ("noentry", "softdisable"):
             return ("ORANGE", "solid", None)
         if event_type == "warning":
-            return ("ORANGE", "blink", "fast")
+            return ("ORANGE", "solid", None)
         if event_type == "userdisable":
             return ("BLUE", "solid", None)
 
