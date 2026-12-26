@@ -10,7 +10,7 @@ export VECLIB_MAXIMUM_THREADS=1
 # default for TICI while selecting the Kommu image version on KA2.
 if [ -z "${AGNOS_VERSION:-}" ]; then
   if [ -f /KA2 ]; then
-    export AGNOS_VERSION="12.0.1"
+    export AGNOS_VERSION="13"
   else
     export AGNOS_VERSION="20.8"
   fi
