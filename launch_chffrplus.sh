@@ -23,7 +23,7 @@ function agnos_init {
   if [ "$(< /VERSION)" != "$AGNOS_VERSION" ]; then
     if [ -f /KA2 ]; then
       AGNOS_PY="$DIR/openpilot/common/hardware/ka2/agnos.py"
-      MANIFEST="$DIR/openpilot/common/hardware/ka2/agnos.json"
+      MANIFEST="$DIR/system/hardware/ka2/agnos.json"
     else
       AGNOS_PY="$DIR/openpilot/common/hardware/comma/agnos.py"
       MANIFEST="$DIR/openpilot/system/hardware/comma/agnos.json"
@@ -80,7 +80,7 @@ function launch {
           # platform manifest checked with the updater from the old checkout.
           if [ -f /KA2 ]; then
             OLD_AGNOS_PY="/data/safe_staging/old_openpilot/system/hardware/ka2/agnos.py"
-            NEW_MANIFEST="$DIR/openpilot/common/hardware/ka2/agnos.json"
+            NEW_MANIFEST="$DIR/system/hardware/ka2/agnos.json"
             if [ -x "$OLD_AGNOS_PY" ] && "$OLD_AGNOS_PY" --verify "$NEW_MANIFEST"; then
               sudo reboot || true
               exit 1

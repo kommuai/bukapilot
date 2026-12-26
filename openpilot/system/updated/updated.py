@@ -206,7 +206,7 @@ def finalize_update() -> None:
 def handle_agnos_update() -> None:
   if KA2:
     from openpilot.common.hardware.ka2.agnos import flash_agnos_update, get_target_slot_number
-    manifest = "openpilot/common/hardware/ka2/agnos.json"
+    manifest = "system/hardware/ka2/agnos.json"
     platform_name = "KA2 AGNOS"
   else:
     from openpilot.common.hardware.comma.agnos import flash_agnos_update, get_target_slot_number
