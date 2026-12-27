@@ -8,6 +8,9 @@
 #if __COMMA_HARDWARE__
 #include "common/hardware/comma/hardware.h"
 #define Hardware HardwareComma
+#elif defined(RK3588) && RK3588
+#include "common/hardware/ka2/hardware.h"
+#define Hardware HardwareKa2
 #else
 #include "common/hardware/pc/hardware.h"
 #define Hardware HardwarePC

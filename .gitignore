@@ -50,8 +50,7 @@ st[0-9A-Za-z][0-9A-Za-z][0-9A-Za-z][0-9A-Za-z][0-9A-Za-z][0-9A-Za-z]
 *.stats
 *.pkl
 *.pkl*
-*_tinygrad.safetensors
-!openpilot/selfdrive/modeld/models/big_*_tinygrad.safetensors
+!openpilot/selfdrive/modeld/models/big_*_tinygrad.pkl
 config.json
 compile_commands.json
 compare_runtime*.html
@@ -93,8 +92,22 @@ build/
 !.vscode/extensions.json
 !.vscode/*.code-snippets
 
+# Local History for Visual Studio Code
+.history/
+
+# Built Visual Studio Code Extensions
+*.vsix
+
+### VisualStudioCode Patch ###
+# Ignore all local history of files
+.history
+.ionide
+
 # agents
 .claude/
 .context/
 PLAN.md
 TASK.md
+
+# KA2 WIP (keep locally; not part of bumpbump bring-up)
+openpilot/selfdrive/pandad/usb.cc

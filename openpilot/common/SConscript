@@ -1,4 +1,4 @@
-Import('env')
+Import('env', 'device')
 
 common_libs = [
   'params.cc',
@@ -7,6 +7,9 @@ common_libs = [
   'ratekeeper.cc',
   'yuv.cc',
 ]
+
+if device == 'KA2':
+  common_libs += ['#common/clutil.cc', '#common/rkutil.cc']
 
 _common = env.Library('common', common_libs, LIBS="json11")
 Export('_common')

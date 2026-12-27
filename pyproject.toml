@@ -19,12 +19,18 @@ dependencies = [
   "sounddevice",  # micd + soundd
   "requests",     # many one-off uses
   "tqdm",         # cars (fw_versions.py) on start + many one-off uses
-
+  "sympy",        # rednose helpers and locationd models
+  "casadi >=3.6.6",  # longitudinal MPC
+  "pycryptodome", # Athena and opendbc SecOC
+  "libusb1",      # Panda and Chestnut USB access
+  "onnx >=1.14.0", # opt-in Tinygrad compile3 artifact build
+  "msgpack",      # Kommu appbridge BLE protocol
+  "psutil",       # Kommu appbridge Wi-Fi/video services
   # core
   "scons",
-  "pycapnp>=2.3.0",
+  "nanobind >=2.0", # SConstruct native build bindings
+  "pycapnp==2.1.0",  # 2.2 introduces a memory leak due to cyclic references
   "numpy >=2.0",
-
   # vendored native dependencies
   "comma-deps-capnproto",
   "comma-deps-acados",
@@ -33,20 +39,18 @@ dependencies = [
   "comma-deps-zstd",
   "comma-deps-json11",
   "comma-deps-gcc-arm-none-eabi",
-
   # athena
   "PyJWT[crypto]",
   "websocket_client",
-
   # joystickd
   "inputs",
-
   # these should be removed
-  "setproctitle",
+  "setproctitle", # manager child process names
+  "jeepney",
   "zstandard",  # this can go once we're on Python 3.14+
-
   # ui
   "comma-deps-raylib",
+  "cffi>=2.1.1",
 ]
 
 [project.optional-dependencies]
@@ -135,8 +139,8 @@ lint.ignore = [
   "RUF001", "RUF005", "RUF010", "RUF012", "RUF015", "RUF046",
   "PLW0108", "PLW0603", "PLW1510", "PLW1641", "PLW2901",
 ]
-line-length = 160
 lint.flake8-implicit-str-concat.allow-multiline = false
+line-length = 160
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "time.time".msg = "Use time.monotonic. time.time can skip due to its reference clock, you probably want a monotonic clock"

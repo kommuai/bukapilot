@@ -12,7 +12,12 @@ import eigen
 import SCons.Errors
 from SCons.Defaults import _stripixes
 
-COMMA_HARDWARE = os.path.isfile('/AGNOS')
+AGNOS = os.path.isfile('/AGNOS')
+TICI = os.path.isfile('/TICI')
+KA2 = os.path.isfile('/KA2')
+COMMA_HARDWARE = AGNOS and not KA2
+device = os.environ.get('OPENPILOT_DEVICE', 'TICI' if TICI else 'KA2' if KA2 else '')
+build_gui = os.environ.get('OPENPILOT_BUILD_GUI', '1') == '1' and device != 'KA2'
 
 SCons.Warnings.warningAsException(True)
 
@@ -27,7 +32,7 @@ release = not os.path.exists(File('#.gitmodules').abspath) # file absent on rele
 AddOption('--minimal',
           action='store_false',
           dest='extras',
-          default=(not COMMA_HARDWARE and not release),
+          default=(not COMMA_HARDWARE and not KA2 and not release),
           help='the minimum build to run openpilot. no tests, tools, etc.')
 
 submodule_python_paths = [
@@ -51,16 +56,20 @@ if platform.system() == "Darwin":
   arch = "Darwin"
 elif arch == "aarch64" and COMMA_HARDWARE:
   arch = "comma_arm64"
+elif arch == "aarch64" and KA2:
+  arch = "larch64"
 assert arch in [
   "comma_arm64",  # linux comma hardware (AGNOS) arm64
+  "larch64",      # linux KA2 arm64
   "aarch64",      # linux pc arm64
   "x86_64",       # linux pc x64
   "Darwin",       # macOS arm64 (x86 not supported)
 ]
 
-pkg_names = ['acados', 'capnproto', 'ffmpeg', 'json11', 'ncurses', 'zstd']
+pkg_names = ['acados', 'capnproto', 'ffmpeg', 'json11', 'zstd']
 pkgs = [importlib.import_module(name) for name in pkg_names]
 acados = pkgs[pkg_names.index('acados')]
+capnproto = pkgs[pkg_names.index('capnproto')]
 ffmpeg = pkgs[pkg_names.index('ffmpeg')]
 ffmpeg_libs = ['avformat', 'avcodec', 'swresample', 'avutil']
 acados_include_dirs = [
@@ -78,6 +87,8 @@ acados_include_dirs = [
 allowed_system_libs = {
   "EGL", "GLESv2", "GL",
   "dl", "drm", "gbm", "m", "pthread",
+  # KA2 camerad / RK stack (device images ship these as system libs)
+  "jpeg", "yuv", "rga", "rkaiq", "OpenCL", "rknnrt",
 }
 
 def _resolve_lib(env, name):
@@ -122,7 +133,7 @@ env = Environment(
     "-O2",
     "-Wunused",
     "-Werror",
-    "-Wshadow" if arch in ("Darwin", "comma_arm64") else "-Wshadow=local",
+  "-Wshadow" if arch in ("Darwin", "comma_arm64") else "-Wshadow=local",
     "-Wno-unknown-warning-option",
     "-Wno-inconsistent-missing-override",
     "-Wno-c99-designator",
@@ -155,6 +166,7 @@ env = Environment(
   tools=["default", "compilation_db", "rednose_filter"],
   toolpath=["#rednose_repo/site_scons/site_tools"],
 )
+env.PrependENVPath("PATH", capnproto.BIN_DIR)
 # SCons' Darwin linker tool doesn't define the variables used to expand RPATH.
 if arch == "Darwin":
   env["RPATHPREFIX"] = "-Wl,-rpath,"
@@ -164,15 +176,23 @@ if arch != "comma_arm64":
   env['_LIBFLAGS'] = _libflags
 
 # Arch-specific flags and paths
-if arch == "comma_arm64":
+if arch in ("comma_arm64", "larch64"):
   env["CC"] = "clang"
   env["CXX"] = "clang++"
   env.Append(LIBPATH=[
     "/usr/lib/aarch64-linux-gnu",
   ])
-  arch_flags = ["-D__COMMA_HARDWARE__", "-mcpu=cortex-a57"]
-  env.Append(CCFLAGS=arch_flags)
-  env.Append(CXXFLAGS=arch_flags)
+  if arch == "larch64":
+    env.Append(CPPPATH=["#third_party/opencl/include", "/usr/include/rockchip", "/usr/local/include/rockchip"])
+    env.Append(LIBPATH=["/usr/local/lib", "/system/vendor/lib64", f"#third_party/rknpu/{arch}"])
+    if KA2:
+      env.Append(CPPPATH=["#third_party/rknpu/include", "/usr/include/rkaiq"])
+      env.Append(CCFLAGS=["-DRK3588"])
+      env.Append(CXXFLAGS=["-DRK3588"])
+  else:
+    arch_flags = ["-D__COMMA_HARDWARE__", "-mcpu=cortex-a57"]
+    env.Append(CCFLAGS=arch_flags)
+    env.Append(CXXFLAGS=arch_flags)
 elif arch == "Darwin":
   env.Append(LIBPATH=[
     "/System/Library/Frameworks/OpenGL.framework/Libraries",
@@ -233,10 +253,10 @@ else:
   envNanobind["LINKFLAGS"] = ["-pthread", "-shared"]
 Export('envNanobind')
 
-Export('env', 'arch', 'acados', 'ffmpeg_libs')
+Export('env', 'arch', 'acados', 'capnproto', 'ffmpeg_libs', 'device', 'build_gui')
 
 # Setup cache dir
-cache_dir = '/data/scons_cache' if arch == "comma_arm64" else '/tmp/scons_cache'
+cache_dir = '/data/scons_cache' if arch in ("comma_arm64", "larch64") else '/tmp/scons_cache'
 cache_size_limit = 4e9 if "CI" in os.environ else 2e9
 CacheDir(cache_dir)
 Clean(["."], cache_dir)
@@ -292,7 +312,7 @@ SConscript([
 ])
 
 # Build desktop-only tools
-if GetOption('extras') and arch != "comma_arm64":
+if GetOption('extras') and arch not in ("comma_arm64", "larch64"):
   SConscript([
     'openpilot/tools/replay/SConscript',
     'openpilot/tools/cabana/SConscript',

@@ -17,7 +17,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_HW
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
-from openpilot.common.hardware import HARDWARE, COMMA_HARDWARE, PC
+from openpilot.common.hardware import HARDWARE, COMMA_HARDWARE, KA2, PC
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.git import get_short_branch
 from openpilot.common.hardware.usb import CHESTNUT_FW_VERSION, CHESTNUT_USB_PRODUCT, get_usb_state, get_usb_topology, is_chestnut_usb_id, set_usb_state
@@ -38,6 +38,30 @@ TEMP_TAU = 5.   # 5s time constant
 DISCONNECT_TIMEOUT = 5.  # wait 5 seconds before going offroad after disconnect so you get an alert
 PANDA_STATES_TIMEOUT = round(1000 / SERVICE_LIST['pandaStates'].frequency * 1.5)  # 1.5x the expected pandaState frequency
 ONROAD_CYCLE_TIME = 1  # seconds to wait offroad after requesting an onroad cycle
+
+
+def _set_device_network_info(device_state, info: dict | None) -> None:
+  if not info:
+    return
+  ni = device_state.networkInfo
+  ni.technology = str(info.get('technology', ''))
+  ni.operator = str(info.get('operator', ''))
+  ni.band = str(info.get('band', ''))
+  ni.channel = int(info.get('channel', 0)) & 0xFFFF
+  ni.extra = str(info.get('extra', ''))
+  ni.state = str(info.get('state', ''))
+
+
+def _status_dict(msg, field: str = "") -> dict:
+  if msg is None:
+    return {}
+  try:
+    reader = msg.as_reader() if hasattr(msg, 'as_reader') else msg
+    return strip_deprecated_keys(reader.to_dict())
+  except RuntimeError as e:
+    cloudlog.error(f"failed to serialize capnp message for STATUS_PACKET ({field or 'unknown'}): {e!r}")
+    return {}
+
 
 class Chestnut:
   # flash before going onroad, modeld ignores chestnut until the product string matches
@@ -268,7 +292,8 @@ def hardware_thread(end_event, hw_queue) -> None:
     if sm.updated['pandaStates'] and len(pandaStates) > 0:
 
       # Set ignition based on any panda connected
-      onroad_conditions["ignition"] = any(ps.ignitionLine or ps.ignitionCan for ps in pandaStates if ps.pandaType != log.PandaState.PandaType.unknown)
+      onroad_conditions["ignition"] = any(ps.ignitionLine or ps.ignitionCan for ps in pandaStates
+                                          if ps.pandaType != log.PandaState.PandaType.unknown)
 
       pandaState = pandaStates[0]
 
@@ -299,6 +324,8 @@ def hardware_thread(end_event, hw_queue) -> None:
     msg.deviceState.freeSpacePercent = get_available_percent(default=100.0)
     msg.deviceState.memoryUsagePercent = int(round(memory_usage))
     msg.deviceState.gpuUsagePercent = int(round(HARDWARE.get_gpu_usage_percent()))
+    if KA2:
+      msg.deviceState.npuUsagePercent = HARDWARE.get_npu_usage_percent()
     online_cpu_usage = [int(round(n)) for n in cpu_usage]
     offline_cpu_usage = [0., ] * (len(msg.deviceState.cpuTempC) - len(online_cpu_usage))
     msg.deviceState.cpuUsagePercent = online_cpu_usage + offline_cpu_usage
@@ -307,8 +334,7 @@ def hardware_thread(end_event, hw_queue) -> None:
     msg.deviceState.networkMetered = last_hw_state.network_metered
     msg.deviceState.networkStrength = last_hw_state.network_strength
     msg.deviceState.networkStats = last_hw_state.network_stats
-    if last_hw_state.network_info is not None:
-      msg.deviceState.networkInfo = last_hw_state.network_info
+    _set_device_network_info(msg.deviceState, last_hw_state.network_info)
 
     msg.deviceState.modemTempC = last_hw_state.modem_temps
 
@@ -459,10 +485,11 @@ def hardware_thread(end_event, hw_queue) -> None:
     if rising_edge_started or (count % int(status_packet_interval / DT_HW)) == 0:
       dat = {
         'count': count,
-        'pandaStates': [strip_deprecated_keys(p.to_dict()) for p in pandaStates],
-        'peripheralState': strip_deprecated_keys(peripheralState.to_dict()),
-        'location': (strip_deprecated_keys(sm["gpsLocationExternal"].to_dict()) if sm.alive["gpsLocationExternal"] else None),
-        'deviceState': strip_deprecated_keys(msg.to_dict())
+        'pandaStates': [_status_dict(p, 'pandaState') for p in pandaStates],
+        'peripheralState': _status_dict(peripheralState, 'peripheralState'),
+        'location': (_status_dict(sm["gpsLocationExternal"], 'gpsLocationExternal')
+                     if sm.alive["gpsLocationExternal"] else None),
+        'deviceState': _status_dict(msg.deviceState, 'deviceState'),
       }
       cloudlog.event("STATUS_PACKET", **dat)
 

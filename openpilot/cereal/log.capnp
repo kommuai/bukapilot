@@ -185,6 +185,7 @@ struct InitData {
     pc @5;
     tizi @6;  # comma 3X
     mici @7;  # comma four
+    ka2 @8;
   }
 
   deprecated :group {
@@ -438,6 +439,7 @@ struct DeviceState @0xa4d8b5af2aa492eb {
   memoryUsagePercent @19 :Int8;
   gpuUsagePercent @33 :Int8;
   cpuUsagePercent @34 :List(Int8);  # per-core cpu usage
+  npuUsagePercent @53 :List(Int8);  # per-core npu usage (KA2 / RK3588)
 
   # power
   offroadPowerUsageUwh @23 :UInt32;

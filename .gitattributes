@@ -3,7 +3,7 @@
 # to move existing files into LFS:
 # git add --renormalize .
 *.onnx filter=lfs diff=lfs merge=lfs -text
-openpilot/selfdrive/modeld/models/big_*_tinygrad.safetensors filter=lfs diff=lfs merge=lfs -text
+openpilot/selfdrive/modeld/models/big_*_tinygrad.pkl filter=lfs diff=lfs merge=lfs -text
 *.svg filter=lfs diff=lfs merge=lfs -text
 *.png filter=lfs diff=lfs merge=lfs -text
 *.gif filter=lfs diff=lfs merge=lfs -text
@@ -14,3 +14,9 @@ openpilot/selfdrive/modeld/models/big_*_tinygrad.safetensors filter=lfs diff=lfs
 
 openpilot/selfdrive/car/tests/test_models_segs.txt filter=lfs diff=lfs merge=lfs -text
 openpilot/common/hardware/comma/updater filter=lfs diff=lfs merge=lfs -text
+
+# KA2 RKNN models remain managed by Git LFS.
+*.rknn filter=lfs diff=lfs merge=lfs -text
+
+# These small upstream fixtures are ordinary blobs in the pinned commit.
+openpilot/common/tests/fixtures/qrcode_*.npz -filter -diff -merge -text

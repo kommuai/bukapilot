@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A small Git LFS client backed by a Hugging Face bucket."""
+"""Openpilot LFS client with GitLab-backed pushes and legacy Hugging Face reads."""
 
 import argparse
 import concurrent.futures
@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 POINTER_VERSION = "https://git-lfs.github.com/spec/v1"
@@ -34,8 +35,66 @@ def git(*args, stdin=None, check=True):
   return subprocess.run(["git", *args], input=stdin, capture_output=True, check=check).stdout
 
 
+def fetch_exclude():
+  # .lfsconfig disables stock Git LFS because this repo uses multiple object stores.
+  # The custom client should honor checkout-local excludes, not that repo setting.
+  return git("config", "--local", "--get", "lfs.fetchexclude", check=False).decode().strip()
+
+
 ROOT, GIT_DIR = map(Path, git("rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir").decode().splitlines())
 STORE = GIT_DIR / "lfs" / "objects"
+LFS_MEDIA_TYPE = "application/vnd.git-lfs+json"
+MAX_LFS_BATCH_RESPONSE_SIZE = 4 << 20
+
+
+def is_gitlab_https_url(url):
+  try:
+    parsed = urllib.parse.urlsplit(url)
+    port = parsed.port
+  except (TypeError, ValueError):
+    return False
+  return (parsed.scheme == "https" and parsed.hostname == "gitlab.com" and port in (None, 443)
+          and parsed.username is None and parsed.password is None and not parsed.fragment)
+
+
+class GitLabRedirectHandler(urllib.request.HTTPRedirectHandler):
+  def redirect_request(self, req, fp, code, msg, headers, newurl):
+    if not is_gitlab_https_url(newurl):
+      raise urllib.error.HTTPError(req.full_url, code, "refusing untrusted Git LFS redirect", headers, fp)
+    return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def urlopen_gitlab(request, timeout):
+  return urllib.request.build_opener(GitLabRedirectHandler()).open(request, timeout=timeout)
+
+
+def read_limited(response, limit):
+  data = bytearray()
+  while len(data) <= limit:
+    chunk = response.read(min(64 * 1024, limit + 1 - len(data)))
+    if not chunk:
+      break
+    data.extend(chunk)
+  if len(data) > limit:
+    raise RuntimeError("Git LFS batch response exceeds size limit")
+  return bytes(data)
+
+
+def git_lfs_batch_url():
+  value = git("config", "--get", "lfs.url", check=False).decode().strip()
+  config_path = ROOT / ".lfsconfig"
+  if not value and config_path.is_file():
+    value = git("config", "--file", str(config_path), "--get", "lfs.url", check=False).decode().strip()
+  if not value:
+    return None
+  # The fallback is intentionally limited to the configured GitLab LFS store.
+  if not is_gitlab_https_url(value):
+    return None
+  parsed = urllib.parse.urlsplit(value)
+  path = parsed.path.rstrip("/")
+  if not path.endswith("/objects/batch"):
+    path += "/objects/batch"
+  return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
 
 
 # TODO: Remove this helper and its call once migration from stock Git LFS is no longer supported.
@@ -148,7 +207,7 @@ def store(chunks):
 
 
 def transfer_workers():
-  return int(git("config", "--get", "--default", "16", "lfs.concurrenttransfers"))
+  return int(git("config", "--get", "--default", "16", "lfs.concurrenttransfers").decode().strip())
 
 
 def parallel(function, arguments, workers=None):
@@ -181,6 +240,78 @@ def object_info(objects):
     with urllib.request.urlopen(request, timeout=30) as response:
       found.update((item["path"], item["size"]) for item in json.load(response))
   return found
+
+
+def gitlab_batch(objects):
+  endpoint = git_lfs_batch_url()
+  if endpoint is None:
+    return {}
+  found = {}
+  oids = list(objects)
+  ref = git("symbolic-ref", "--quiet", "HEAD", check=False).decode().strip() or "refs/heads/bumpbump"
+  for start in range(0, len(oids), 100):
+    batch = {oid: objects[oid] for oid in oids[start:start + 100]}
+    payload = {
+      "operation": "download",
+      "transfers": ["basic"],
+      "ref": {"name": ref},
+      "objects": [{"oid": oid, "size": size} for oid, size in batch.items()],
+    }
+    request = urllib.request.Request(endpoint, data=json.dumps(payload).encode(), headers={
+      "Accept": LFS_MEDIA_TYPE,
+      "Content-Type": LFS_MEDIA_TYPE,
+    })
+    with urlopen_gitlab(request, timeout=30) as response:
+      result = json.loads(read_limited(response, MAX_LFS_BATCH_RESPONSE_SIZE))
+    found.update((item["oid"], item) for item in result.get("objects", []))
+  return found
+
+
+def download_gitlab(oid, size, path):
+  for attempt in range(4):
+    try:
+      item = gitlab_batch({oid: size}).get(oid)
+      if item is None or item.get("error") is not None:
+        raise RuntimeError(f"LFS object {oid} is unavailable at the configured endpoint")
+      if item.get("size", size) != size:
+        raise RuntimeError(f"invalid LFS object size for {oid}: expected {size}, got {item.get('size')}")
+      action = item.get("actions", {}).get("download")
+      if not action or not action.get("href"):
+        raise RuntimeError(f"LFS endpoint did not provide a download action for {oid}")
+      action_url = action["href"]
+      if not is_gitlab_https_url(action_url):
+        raise RuntimeError("LFS endpoint returned an untrusted download action URL")
+      action_headers = action.get("header", {})
+      if not isinstance(action_headers, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in action_headers.items()):
+        raise RuntimeError("LFS endpoint returned invalid download action headers")
+      forbidden_headers = {"host", "connection", "content-length", "transfer-encoding", "proxy-authorization", "proxy-connection"}
+      if any(k.lower() in forbidden_headers or k.lower().startswith("proxy-") for k in action_headers):
+        raise RuntimeError("LFS endpoint returned unsafe download action headers")
+      request = urllib.request.Request(action_url, headers=action_headers)
+      with urlopen_gitlab(request, timeout=60) as response:
+        content_length = response.headers.get("Content-Length")
+        if content_length is not None:
+          try:
+            response_size = int(content_length)
+          except ValueError as error:
+            raise RuntimeError("LFS download returned an invalid Content-Length") from error
+          if response_size != size:
+            raise RuntimeError(f"LFS download length mismatch for {oid}: expected {size}, got {response_size}")
+        written = 0
+        with path.open("wb") as out:
+          while chunk := response.read(min(1024 * 1024, size - written + 1)):
+            written += len(chunk)
+            if written > size:
+              raise RuntimeError(f"LFS download exceeded declared size for {oid}")
+            out.write(chunk)
+        if written != size:
+          raise RuntimeError(f"LFS download length mismatch for {oid}: expected {size}, got {written}")
+      return
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError) as error:
+      retryable = not isinstance(error, urllib.error.HTTPError) or error.code in (408, 429) or 500 <= error.code < 600
+      if not retryable or attempt == 3:
+        raise
+      time.sleep(2 ** attempt)
 
 
 def download_http(oid, size, path, span=None):
@@ -225,7 +356,12 @@ def download_one(oid, size):
     dst.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f"{oid}-", dir=dst.parent) as directory:
       tmp = Path(directory) / "object"
-      download_http(oid, size, tmp)
+      try:
+        download_http(oid, size, tmp)
+      except urllib.error.HTTPError as error:
+        if error.code not in (403, 404, 410) or git_lfs_batch_url() is None:
+          raise
+        download_gitlab(oid, size, tmp)
       if tmp.stat().st_size != size or hash_file(tmp) != oid:
         raise RuntimeError(f"sha256 mismatch for {oid}")
       os.replace(tmp, dst)
@@ -280,7 +416,7 @@ def write_packets(source):
 
 
 def filter_process():
-  exclude = git("config", "--get", "lfs.fetchexclude", check=False).decode().strip()
+  exclude = fetch_exclude()
   list(read_packets(sys.stdin.buffer))
   write_packets((b"git-filter-server\n", b"version=2\n"))
   capabilities = {line.rstrip(b"\n") for line in read_packets(sys.stdin.buffer)}
@@ -387,7 +523,7 @@ def pull(exclude=None):
   install()
   found = pointers_for_index()
   if exclude is None:
-    exclude = git("config", "--get", "lfs.fetchexclude", check=False).decode().strip()
+    exclude = fetch_exclude()
   if exclude:
     found = {obj: kept for obj, paths in found.items() if (kept := [path for path in paths if not excluded(path, exclude)])}
   parallel(download_one, found)
@@ -478,23 +614,13 @@ def upload(objects):
       raise RuntimeError(f"uploaded object {oid} is missing or has the wrong size")
 
 
-def pre_push(remote):
+def pre_push(remote, url=None):
   if os.environ.get("GIT_LFS_SKIP_PUSH", "").upper() in TRUE_VALUES:
     return
-  input_data = sys.stdin.buffer.read()
-  updates = (line.decode().split() for line in input_data.splitlines())
-  local_oids = [local_oid for _local_ref, local_oid, _remote_ref, _remote_oid in updates if local_oid != ZERO]
-  if not local_oids:
-    return
-  output = git("rev-list", "--objects", "--no-object-names", *local_oids, "--not", f"--remotes={remote}")
-  object_ids = output.decode().splitlines()
-  objects = [parsed for _oid, data in cat_small(object_ids) if (parsed := parse_pointer(data))]
-  try:
-    upload(objects)
-  except urllib.error.HTTPError as error:
-    if error.code not in (401, 403):
-      raise
-    sys.exit(f"lfs.py: uploading LFS objects to {BUCKET} needs a Hugging Face token with write access (hf auth login, or set HF_TOKEN)")
+  command = ["git", "lfs", "pre-push", remote]
+  if url:
+    command.append(url)
+  subprocess.run(command, stdin=sys.stdin.buffer, check=True)
 
 
 def main():
