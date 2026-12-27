@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 import os
 import base64
-from openpilot.selfdrive.modeld.helpers import load_model
+from pathlib import Path
+from openpilot.selfdrive.modeld.helpers import MODELS_DIR, load_oob
 from tinygrad.tensor import Tensor
 import time
 import pickle
@@ -12,6 +13,7 @@ from openpilot.cereal.messaging import PubMaster, SubMaster
 from openpilot.cereal.visionipc import VisionStreamType
 from msgq.visionipc import VisionIpcClient, VisionBuf
 from openpilot.common.swaglog import cloudlog
+from openpilot.common.hardware import KA2
 from openpilot.common.realtime import config_realtime_process
 from openpilot.common.transformations.model import dmonitoringmodel_intrinsics
 from openpilot.common.transformations.camera import _ar_ox_fisheye, _os_fisheye
@@ -19,6 +21,44 @@ from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.selfdrive.modeld.parse_model_outputs import sigmoid, safe_exp
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
+MODEL_PKL_PATH = MODELS_DIR / 'dmonitoring_model_tinygrad.pkl'
+METADATA_PATH = MODELS_DIR / 'dmonitoring_model_metadata.pkl'
+
+
+class ModelInputWarper:
+  """Upstream Tinygrad camera-to-model transform shared by both inference backends."""
+  def __init__(self, cam_w: int, cam_h: int, device: str):
+    self.device = device
+    self.frame_buf_params = get_nv12_info(cam_w, cam_h)
+    self._blob_cache: dict[int, Tensor] = {}
+    # Mali cannot sample the camera mapping in place; from_blob yields an empty warp.
+    self._frame_dev: Tensor | None = None
+    self._frame_np: np.ndarray | None = None
+    self._frame_host = None
+    self.warp_inputs_np = {'transform': np.zeros((3, 3), dtype=np.float32)}
+    self.warp_inputs = {k: Tensor(v, device='NPY') for k, v in self.warp_inputs_np.items()}
+    warp_path = MODELS_DIR / f'dm_warp_{cam_w}x{cam_h}_tinygrad.pkl'
+    with open(warp_path, 'rb') as f:
+      self.image_warp = pickle.load(f)['run']
+
+  def run(self, buf: VisionBuf, transform: np.ndarray) -> Tensor:
+    if self.device == 'CL':
+      if self._frame_dev is None:
+        self._frame_np = np.zeros(self.frame_buf_params[3], dtype=np.uint8)
+        self._frame_host = Tensor(self._frame_np, device='NPY')._buffer()
+        self._frame_dev = Tensor.empty(self.frame_buf_params[3], dtype='uint8', device=self.device).realize()
+      assert self._frame_np is not None and self._frame_host is not None and self._frame_dev is not None
+      np.copyto(self._frame_np, np.frombuffer(buf.data, dtype=np.uint8, count=self.frame_buf_params[3]))
+      self._frame_dev._buffer().copy_from(self._frame_host)
+      input_frame = self._frame_dev
+    else:
+      ptr = np.frombuffer(buf.data, dtype=np.uint8).ctypes.data
+      # VIPC owns a ring of camera buffers; retain one Tensor wrapper per address.
+      if ptr not in self._blob_cache:
+        self._blob_cache[ptr] = Tensor.from_blob(ptr, (self.frame_buf_params[3],), dtype='uint8', device=self.device)
+      input_frame = self._blob_cache[ptr]
+    self.warp_inputs_np['transform'][:] = transform
+    return self.image_warp(input_frame=input_frame, M_inv=self.warp_inputs['transform'])
 
 
 class ModelState:
@@ -26,7 +66,7 @@ class ModelState:
   output: np.ndarray
 
   def __init__(self, cam_w: int, cam_h: int):
-    jits = load_model('dmonitoring_model')
+    jits = load_oob(MODEL_PKL_PATH)
     self.DEV = jits['input_specs']['input_img'][2]
     self.input_shapes = jits['metadata']['input_shapes']
     self.output_slices = pickle.loads(base64.b64decode(jits['metadata']['metadata']['output_slices']))
@@ -35,15 +75,11 @@ class ModelState:
       'calib': np.zeros(self.input_shapes['calib'], dtype=np.float32),
     }
 
-    self.warp_inputs_np = {'transform': np.zeros((3,3), dtype=np.float32)}
-    self.warp_inputs = {k: Tensor(v, device='NPY') for k,v in self.warp_inputs_np.items()}
-    self.frame_buf_params = get_nv12_info(cam_w, cam_h)
+    self.warper = ModelInputWarper(cam_w, cam_h, self.DEV)
     self.tensor_inputs = {k: Tensor(v, device=self.DEV).realize() for k,v in self.numpy_inputs.items()}
     self.calib_host = Tensor(self.numpy_inputs['calib'], device='NPY')._buffer()
-    self._blob_cache : dict[int, Tensor] = {}
     self.model_run = jits['run']
     self.outputs = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize() for name, (shape, dtype, device) in jits['output_specs'].items()}
-    self.image_warp = load_model(f'dm_warp_{cam_w}x{cam_h}')['run']
 
   def run(self, buf: VisionBuf, calib: np.ndarray, transform: np.ndarray) -> tuple[np.ndarray, float]:
     self.numpy_inputs['calib'][0,:] = calib
@@ -51,13 +87,7 @@ class ModelState:
     t1 = time.perf_counter()
     self.tensor_inputs['calib']._buffer().copy_from(self.calib_host)
 
-    ptr = np.frombuffer(buf.data, dtype=np.uint8).ctypes.data
-    # There is a ringbuffer of imgs, just cache tensors pointing to all of them
-    if ptr not in self._blob_cache:
-      self._blob_cache[ptr] = Tensor.from_blob(ptr, (self.frame_buf_params[3],), dtype='uint8', device=self.DEV)
-
-    self.warp_inputs_np['transform'][:] = transform[:]
-    self.tensor_inputs['input_img'] = self.image_warp(input_frame=self._blob_cache[ptr], M_inv=self.warp_inputs['transform'])
+    self.tensor_inputs['input_img'] = self.warper.run(buf, transform)
 
     self.model_run(output_buffers=self.outputs, **self.tensor_inputs)
     output = self.outputs['outputs'].numpy().astype(np.float32).reshape(-1)
@@ -65,33 +95,6 @@ class ModelState:
     t2 = time.perf_counter()
     return output, t2 - t1
 
-def slice_outputs(model_outputs, output_slices):
-  return  {k: model_outputs[np.newaxis, v] for k,v in output_slices.items()}
-
-def parse_model_output(model_output):
-  parsed = {}
-  parsed['wheel_on_right'] = sigmoid(model_output['wheel_on_right'])
-  for ds_suffix in ['lhd', 'rhd']:
-    face_descs = model_output[f'face_descs_{ds_suffix}']
-    parsed[f'face_descs_{ds_suffix}'] = face_descs[:, :-6]
-    parsed[f'face_descs_{ds_suffix}_std'] = safe_exp(face_descs[:, -6:])
-    for key in ['face_prob', 'left_eye_prob', 'right_eye_prob','left_blink_prob', 'right_blink_prob', 'sunglasses_prob', 'using_phone_prob', 'sleep_prob']:
-      parsed[f'{key}_{ds_suffix}'] = sigmoid(model_output[f'{key}_{ds_suffix}'])
-  return parsed
-
-def fill_driver_data(msg, model_output, ds_suffix):
-  msg.faceOrientation = model_output[f'face_descs_{ds_suffix}'][0, :3].tolist()
-  msg.faceOrientationStd = model_output[f'face_descs_{ds_suffix}_std'][0, :3].tolist()
-  msg.facePosition = model_output[f'face_descs_{ds_suffix}'][0, 3:5].tolist()
-  msg.facePositionStd = model_output[f'face_descs_{ds_suffix}_std'][0, 3:5].tolist()
-  msg.faceProb = model_output[f'face_prob_{ds_suffix}'][0, 0].item()
-  msg.leftEyeProb = model_output[f'left_eye_prob_{ds_suffix}'][0, 0].item()
-  msg.rightEyeProb = model_output[f'right_eye_prob_{ds_suffix}'][0, 0].item()
-  msg.leftBlinkProb = model_output[f'left_blink_prob_{ds_suffix}'][0, 0].item()
-  msg.rightBlinkProb = model_output[f'right_blink_prob_{ds_suffix}'][0, 0].item()
-  msg.sunglassesProb = model_output[f'sunglasses_prob_{ds_suffix}'][0, 0].item()
-  msg.phoneProb = model_output[f'using_phone_prob_{ds_suffix}'][0, 0].item()
-  msg.sleepProb = model_output[f'sleep_prob_{ds_suffix}'][0, 0].item()
 
 def get_driverstate_packet(model_output, frame_id: int, location_ts: int, exec_time: float, gpu_exec_time: float):
   msg = messaging.new_message('driverStateV2', valid=True)
@@ -107,7 +110,7 @@ def get_driverstate_packet(model_output, frame_id: int, location_ts: int, exec_t
 
 
 def main():
-  config_realtime_process(7, 5)
+  config_realtime_process(5 if KA2 else 7, 5)
 
   cloudlog.warning("connecting to cabin stream")
   vipc_client = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_CABIN, True)

@@ -7,11 +7,11 @@ from openpilot.common.transformations.model import MEDMODEL_INPUT_SIZE, DM_INPUT
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
 
-Import('env', 'arch')
+Import('env', 'envCython', 'arch', 'device')
 
 # TODO: add GCC support to tinygrad?
 # tinygrad's CPU:LLVM backend requires libLLVM, skip the build on PC if it's not available
-if arch not in ('comma_arm64', 'Darwin') and ctypes.util.find_library('LLVM') is None:
+if device != 'KA2' and arch not in ('comma_arm64', 'Darwin') and ctypes.util.find_library('LLVM') is None:
   print("\033[93mmodeld: LLVM not found, skipping tinygrad model compilation. Install LLVM to compile models.\033[0m")
   Return()
 
@@ -23,9 +23,22 @@ tinygrad_files = ["#"+x for x in glob.glob(env.Dir("#tinygrad_repo").relpath + "
                   if 'pycache' not in x and os.path.isfile(os.path.join(tinygrad_root, x))]
 
 camera_configs = [(c.width, c.height) for c in (_ar_ox_fisheye, _os_fisheye)]
+if device == 'KA2':
+  # Live OX03C10 frames are 1920x1200 packed NV12, not the 1928x1208 comma sensor size.
+  camera_configs = [(1920, 1200), *camera_configs]
 
-if arch == 'comma_arm64':
-  tg_flags = 'DEV=QCOM:IR3 IMAGE=1 FLOAT16=1 NOLOCALS=1 JIT_BATCH_SIZE=0 OPENPILOT_HACKS=1'
+def nv12_warp_frame(cam_w, cam_h):
+  if device == 'KA2':
+    stride, y_height, uv_height = cam_w, cam_h, cam_h // 2
+    return stride, y_height, uv_height, stride * (y_height + uv_height)
+  stride, y_height, uv_height, _ = get_nv12_info(cam_w, cam_h)
+  return stride, y_height, uv_height, stride * (y_height + uv_height)
+
+if device == 'KA2':
+  # Keep Tinygrad as a selectable KA2 backend alongside the Rockchip RKNN adapter.
+  tg_flags = 'DEV=CL FLOAT16=1 NOLOCALS=1 JIT_BATCH_SIZE=0'
+elif arch == 'comma_arm64':
+  tg_flags = 'DEV=QCOM IMAGE=1 FLOAT16=1 NOLOCALS=1 JIT_BATCH_SIZE=0 OPENPILOT_HACKS=1'
 else:
   # JIT=2 disables graph batching, which produces incorrect outputs after buffers change.
   # Use Apple's clang for the CPU helper runtime without requiring libLLVM.
@@ -39,34 +52,61 @@ compiler = Dir('#tinygrad_repo/examples/openpilot').abspath
 # build on all cores
 taskset = 'taskset -c 0-7 ' if arch == 'comma_arm64' else ''
 
-def compile_model(onnx_path, output_path):
-  onnx_path, output_path = File(onnx_path).abspath, File(output_path).abspath
+def compile_model(onnx_path, pkl_path):
+  onnx_path, target_pkl_path = File(onnx_path).abspath, File(pkl_path).abspath
   cmd = (f'{tg_flags} {mac_brew_string} {taskset}python3 "{compiler}/compile_onnx.py" '
-         f'"{onnx_path}" "{output_path}" --benchmark-runs 1')
+         f'"{onnx_path}" "{target_pkl_path}" --out-of-band --benchmark-runs 1')
   lenv.Command(
-    output_path,
+    target_pkl_path,
     tinygrad_files + [onnx_path, Value(cmd)],
     Action(cmd, "  [ONNX] $TARGET"),
   )
 
-compile_model('models/dmonitoring_model.onnx', 'models/dmonitoring_model_tinygrad.safetensors')
-compile_model('models/driving_supercombo.onnx', 'models/driving_tinygrad.safetensors')
 
-model_w, model_h = MEDMODEL_INPUT_SIZE
-for cam_w, cam_h in camera_configs:
-  warp_path = File(f"models/driving_warp_{cam_w}x{cam_h}_tinygrad.safetensors").abspath
-  stride, y_height, uv_height, _ = get_nv12_info(cam_w, cam_h)
-  cmd = (f'{tg_flags} {mac_brew_string} {taskset}python3 "{compiler}/compile_warp.py" '
-         f'--frame {cam_w},{cam_h},{stride},{y_height},{uv_height},{stride * (y_height + uv_height)} '
-         f'--warp-to {model_w}x{model_h} --layout yuv420 --frames 2 '
-         f'--output {warp_path}')
-  lenv.Command(warp_path, tinygrad_files + warp_deps + [Value(cmd)], cmd)
+def git_lfs_pointer(rel_path):
+  try:
+    with open(File(rel_path).abspath, 'rb') as f:
+      return f.read(7) == b'version'
+  except OSError:
+    return True
 
-dm_w, dm_h = DM_INPUT_SIZE
-for cam_w, cam_h in camera_configs:
-  dm_path = File(f"models/dm_warp_{cam_w}x{cam_h}_tinygrad.safetensors").abspath
-  stride, y_height, uv_height, frame_size = get_nv12_info(cam_w, cam_h)
-  cmd = (f'{tg_flags} {mac_brew_string} python3 "{compiler}/compile_warp.py" '
-         f'--frame {cam_w},{cam_h},{stride},{y_height},{uv_height},{frame_size} --warp-to {dm_w}x{dm_h} '
-         f'--layout luma --border-fill 16 --transform-device NPY --output {dm_path}')
-  lenv.Command(dm_path, tinygrad_files + warp_deps + [Value(cmd)], cmd)
+
+# KA2 defaults to RKNN at runtime; tinygrad ONNX/warps need materialized models and are optional.
+ka2_skip_tinygrad = device == 'KA2' and os.environ.get('COMPILE_TINYGRAD', '0') != '1'
+driving_onnx_ok = not git_lfs_pointer('models/driving_supercombo.onnx')
+dm_onnx_ok = not git_lfs_pointer('models/dmonitoring_model.onnx')
+if ka2_skip_tinygrad:
+  print("\033[93mmodeld: KA2 skipping tinygrad ONNX/warp compile (COMPILE_TINYGRAD=1 to enable)\033[0m")
+elif driving_onnx_ok and dm_onnx_ok:
+  compile_model('models/dmonitoring_model.onnx', 'models/dmonitoring_model_tinygrad.pkl')
+  compile_model('models/driving_supercombo.onnx', 'models/driving_tinygrad.pkl')
+else:
+  print("\033[93mmodeld: ONNX looks like a git-lfs pointer; skipping tinygrad compile\033[0m")
+
+if device == 'KA2':
+  # Production KA2 daemons load these from the modeld package.
+  lenv.SharedLibrary('ka2_cl', ['ka2_cl.c'], LIBS=['OpenCL'])
+  SConscript(['ka2/SConscript'], exports={'env': lenv, 'arch': arch, 'device': device})
+
+if not ka2_skip_tinygrad and driving_onnx_ok and dm_onnx_ok:
+  model_w, model_h = MEDMODEL_INPUT_SIZE
+  for cam_w, cam_h in camera_configs:
+    warp_pkl_path = File(f"models/driving_warp_{cam_w}x{cam_h}_tinygrad.pkl").abspath
+    stride, y_height, uv_height, frame_size = nv12_warp_frame(cam_w, cam_h)
+    cmd = (f'{tg_flags} {mac_brew_string} {taskset}python3 "{compiler}/compile_warp.py" '
+           f'--frame {cam_w},{cam_h},{stride},{y_height},{uv_height},{frame_size} '
+           f'--warp-to {model_w}x{model_h} --layout yuv420 --frames 2 '
+           f'--output {warp_pkl_path}')
+    lenv.Command(warp_pkl_path, tinygrad_files + warp_deps + [Value(cmd)], cmd)
+
+  dm_w, dm_h = DM_INPUT_SIZE
+  for cam_w, cam_h in camera_configs:
+    dm_pkl_path = File(f"models/dm_warp_{cam_w}x{cam_h}_tinygrad.pkl").abspath
+    if device == 'KA2':
+      stride, y_height, uv_height, frame_size = nv12_warp_frame(cam_w, cam_h)
+    else:
+      stride, y_height, uv_height, frame_size = get_nv12_info(cam_w, cam_h)
+    cmd = (f'{tg_flags} {mac_brew_string} python3 "{compiler}/compile_warp.py" '
+           f'--frame {cam_w},{cam_h},{stride},{y_height},{uv_height},{frame_size} --warp-to {dm_w}x{dm_h} '
+           f'--layout luma --border-fill 16 --transform-device NPY --output {dm_pkl_path}')
+    lenv.Command(dm_pkl_path, tinygrad_files + warp_deps + [Value(cmd)], cmd)
