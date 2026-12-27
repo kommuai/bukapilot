@@ -318,6 +318,8 @@ struct SensorEventData {
     rpr0521 @9;
     lsm6ds3trc @10;
     mmc5603nj @11;
+    icm42670 @12;  # KA2 IMU
+    lis2mdl @13;   # KA2 magnetometer
   }
 
   # formerly based on android sensor_event_t

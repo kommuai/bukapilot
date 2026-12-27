@@ -34,6 +34,11 @@ def manager_init() -> None:
   if build_metadata.release_channel:
     params.clear_all(ParamKeyFlag.DEVELOPMENT_ONLY)
 
+  # KA2 does not use the upstream Ublox receiver process. Keep the shared
+  # GPS Params contract accurate for consumers before any managed process starts.
+  if KA2:
+    params.put_bool("UbloxAvailable", False, block=True)
+
   if params.get_bool("RecordFrontLock"):
     params.put_bool("RecordFront", True, block=True)
 

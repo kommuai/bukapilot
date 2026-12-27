@@ -24,6 +24,7 @@ _services: dict[str, tuple] = {
   "gyroscope": (True, 104., 104),
   "accelerometer": (True, 104., 104),
   "temperatureSensor": (True, 2., 200),
+  "magnetometer": (True, 20., 20),
   "deviceState": (True, 2., 1),
   "chestnutState": (True, 10., 1),
   "chestnutGpuState": (False, 10.),
