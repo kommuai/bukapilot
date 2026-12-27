@@ -2,12 +2,16 @@ import math
 import numpy as np
 import time
 import wave
+import os
+import re
+import subprocess
 
 
 from openpilot.cereal import log, messaging
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import Ratekeeper
+from openpilot.common.params import Params
 from openpilot.common.utils import retry
 from openpilot.common.swaglog import cloudlog
 
@@ -30,8 +34,12 @@ VOLUME_BASE = 20
 if HARDWARE.get_device_type() == "tizi":
   AMBIENT_DB = 30
   VOLUME_BASE = 10
+elif HARDWARE.get_device_type() == "ka2":
+  # KA2 sound-pressure input currently reports 0 dB; keep alerts at full gain.
+  MIN_VOLUME = MAX_VOLUME
 
 AudibleAlert = log.SelfdriveState.AudibleAlert
+params = Params()
 # internal sound keys, not AudibleAlerts
 CRITICAL_MAX = -1
 DM_CRITICAL_MAX = -2
@@ -79,6 +87,9 @@ class Soundd:
 
     self.current_alert = AudibleAlert.none
     self.current_sound = AudibleAlert.none
+    self.current_sound_override: np.ndarray | None = None
+    self.last_alert_type_name: str | None = None
+    self.custom_refuse_sounds: dict[str, np.ndarray | None] = {}
     self.current_volume = MIN_VOLUME
     self.current_sound_frame = 0
 
@@ -111,7 +122,7 @@ class Soundd:
 
     if self.current_alert != AudibleAlert.none:
       num_loops = sound_list[self.current_alert][1]
-      sound_data = self.loaded_sounds[self.current_sound]
+      sound_data = self._current_sound_data()
       written_frames = 0
 
       current_sound_frame = self.current_sound_frame % len(sound_data)
@@ -132,13 +143,53 @@ class Soundd:
 
     return ret * self.current_volume
 
+  def _current_sound_data(self) -> np.ndarray:
+    return self.current_sound_override if self.current_sound_override is not None else self.loaded_sounds[self.current_sound]
+
+  def _get_refuse_event_sound(self, alert_type_name: str | None) -> np.ndarray | None:
+    if not alert_type_name:
+      return None
+
+    event_name = alert_type_name.split("/", 1)[0]
+    if not event_name or os.path.basename(event_name) != event_name:
+      return None
+    if event_name not in self.custom_refuse_sounds:
+      path = os.path.join(BASEDIR, "openpilot/selfdrive/assets/sounds/events", f"{event_name}.wav")
+      sound_data = None
+      if os.path.isfile(path):
+        try:
+          with wave.open(path, "r") as wavefile:
+            if wavefile.getnchannels() == 1 and wavefile.getsampwidth() == 2 and wavefile.getframerate() == SAMPLE_RATE:
+              sound_data = np.frombuffer(wavefile.readframes(wavefile.getnframes()), dtype=np.int16).astype(np.float32) / (2**15)
+            else:
+              cloudlog.warning(f"Incompatible event sound format: {path}")
+        except (OSError, wave.Error) as e:
+          cloudlog.warning(f"Unable to load event sound {path}: {e}")
+      self.custom_refuse_sounds[event_name] = sound_data
+    return self.custom_refuse_sounds[event_name]
+
   def callback(self, data_out: np.ndarray, frames: int, time, status) -> None:
     if status:
       cloudlog.warning(f"soundd stream over/underflow: {status}")
     data_out[:frames, 0] = self.get_sound_data(frames)
 
-  def update_alert(self, new_alert):
-    current_alert_played_once = self.current_alert == AudibleAlert.none or self.current_sound_frame >= len(self.loaded_sounds[self.current_sound])
+  def update_alert(self, new_alert, quiet_mode=False, alert_type_name=None):
+    refuse_event_sound = self._get_refuse_event_sound(alert_type_name) if new_alert == AudibleAlert.refuse else None
+    if quiet_mode:
+      allowed = new_alert in {
+        AudibleAlert.none,
+        AudibleAlert.prompt,
+        AudibleAlert.promptRepeat,
+        AudibleAlert.promptDistracted,
+        AudibleAlert.warningSoft,
+        AudibleAlert.warningImmediateSystem,
+        AudibleAlert.warningImmediateUser,
+      } or (new_alert == AudibleAlert.refuse and refuse_event_sound is not None)
+      if not allowed or (alert_type_name and "laneChangeBlocked" in alert_type_name):
+        new_alert = AudibleAlert.none
+        refuse_event_sound = None
+
+    current_alert_played_once = self.current_alert == AudibleAlert.none or self.current_sound_frame >= len(self._current_sound_data())
     # let looping sounds finish the current loop instead of cutting off mid tone
     if new_alert == AudibleAlert.none and self.current_alert != AudibleAlert.none and sound_list[self.current_alert][1] is None:
       if current_alert_played_once:
@@ -148,23 +199,26 @@ class Soundd:
         self.current_sound_frame = 0
       return
     self.pending_stop = False
-    if self.current_alert != new_alert and (new_alert != AudibleAlert.none or current_alert_played_once):
+    alert_type_changed = new_alert == AudibleAlert.refuse and self.last_alert_type_name != alert_type_name
+    if (self.current_alert != new_alert or alert_type_changed) and (new_alert != AudibleAlert.none or current_alert_played_once):
       if new_alert in critical_max_sounds:
         self.ramp_start_volume = self.current_volume
         self.ramp_start_time = time.monotonic()
       self.current_alert = new_alert
       self.current_sound = new_alert
+      self.current_sound_override = refuse_event_sound if new_alert == AudibleAlert.refuse else None
+      self.last_alert_type_name = alert_type_name if new_alert == AudibleAlert.refuse else None
       self.current_sound_frame = 0
 
-  def get_audible_alert(self, sm):
+  def get_audible_alert(self, sm, quiet_mode):
     if sm.updated['selfdriveState']:
       new_alert = sm['selfdriveState'].alertSound.raw
-      self.update_alert(new_alert)
+      self.update_alert(new_alert, quiet_mode, sm['selfdriveState'].alertType)
     elif check_selfdrive_timeout_alert(sm):
-      self.update_alert(AudibleAlert.warningImmediateSystem)
+      self.update_alert(AudibleAlert.warningImmediateSystem, quiet_mode)
       self.selfdrive_timeout_alert = True
     elif self.selfdrive_timeout_alert:
-      self.update_alert(AudibleAlert.none)
+      self.update_alert(AudibleAlert.none, quiet_mode)
       self.selfdrive_timeout_alert = False
 
   def calculate_volume(self, weighted_db):
@@ -176,7 +230,9 @@ class Soundd:
     # reload sounddevice to reinitialize portaudio
     sd._terminate()
     sd._initialize()
-    return sd.OutputStream(channels=1, samplerate=SAMPLE_RATE, callback=self.callback, blocksize=SAMPLE_BUFFER)
+    device = micd.select_audio_device(sd, "output")
+    cloudlog.info(f"soundd: selected PortAudio output {device}: {sd.query_devices(device)['name']}")
+    return sd.OutputStream(device=device, channels=1, samplerate=SAMPLE_RATE, callback=self.callback, blocksize=SAMPLE_BUFFER)
 
   def soundd_thread(self):
     # sounddevice must be imported after forking processes
@@ -198,7 +254,7 @@ class Soundd:
           if self.current_alert == AudibleAlert.none:
             self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
 
-        self.get_audible_alert(sm)
+        self.get_audible_alert(sm, params.get_bool("QuietMode"))
 
         if self.current_alert in critical_max_sounds:
           elapsed = time.monotonic() - self.ramp_start_time
@@ -214,8 +270,36 @@ class Soundd:
         assert stream.active
 
 
+def set_ka2_mixer_volume():
+  try:
+    with open("/proc/asound/cards") as cards_file:
+      card_ids = [card_id.strip() for card_id in re.findall(r"^\s*\d+\s+\[([^\]]+)\]:", cards_file.read(), re.MULTILINE)]
+  except OSError as e:
+    cloudlog.warning(f"soundd: unable to inspect ALSA cards: {e}")
+    return
+
+  matching_cards = []
+  for card_id in card_ids:
+    result = subprocess.run(["amixer", "-c", card_id, "scontrols"], capture_output=True, text=True)
+    controls = set(re.findall(r"Simple mixer control '([^']+)'", result.stdout))
+    if {"PCM", "Speaker"}.issubset(controls):
+      matching_cards.append(card_id)
+
+  card_id = next((card for card in matching_cards if "es8388" in card.casefold()), matching_cards[0] if matching_cards else None)
+  if card_id is None:
+    cloudlog.warning("soundd: no ALSA card exposes both PCM and Speaker mixer controls")
+    return
+
+  for control, value in (("PCM", "100%"), ("Speaker", "on")):
+    result = subprocess.run(["amixer", "-c", card_id, "sset", control, value], capture_output=True, text=True)
+    if result.returncode != 0:
+      cloudlog.warning(f"soundd: failed to set {card_id} {control}: {result.stderr.strip()}")
+
+
 def main():
   s = Soundd()
+  if HARDWARE.get_device_type() == "ka2":
+    set_ka2_mixer_volume()
   s.soundd_thread()
 
 
