@@ -2606,6 +2606,12 @@ struct Event {
     wideRoadEncodeIdx @77 :EncodeIndex;
     qNarrowRoadEncodeIdx @90 :EncodeIndex;
 
+    # Kommu side-camera frames and encoders use new ordinals because the
+    # upstream schema has assigned the fork's previous ordinals to other fields.
+    frontLeftCameraState @154 :FrameData;
+    frontRightCameraState @155 :FrameData;
+    backLeftCameraState @156 :FrameData;
+    backRightCameraState @157 :FrameData;
     livestreamNarrowRoadEncodeIdx @117 :EncodeIndex;
     livestreamWideRoadEncodeIdx @118 :EncodeIndex;
     livestreamCabinEncodeIdx @119 :EncodeIndex;

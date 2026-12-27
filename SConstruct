@@ -301,6 +301,8 @@ SConscript([
 
 if arch in ("comma_arm64", "larch64"):
   SConscript(['openpilot/system/camerad/SConscript'])
+if device == "KA2":
+  SConscript(['openpilot/system/sidecamerad/SConscript'])
 
 # Build selfdrive
 SConscript([
