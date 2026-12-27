@@ -6,8 +6,14 @@ export NUMEXPR_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 export VECLIB_MAXIMUM_THREADS=1
 
-if [ -z "$AGNOS_VERSION" ]; then
-  export AGNOS_VERSION="20.8"
+# KA2 tracks a separate AGNOS image from comma devices. Keep the upstream
+# default for TICI while selecting the Kommu image version on KA2.
+if [ -z "${AGNOS_VERSION:-}" ]; then
+  if [ -f /KA2 ]; then
+    export AGNOS_VERSION="13"
+  else
+    export AGNOS_VERSION="20.8"
+  fi
 fi
 
 export STAGING_ROOT="/data/safe_staging"

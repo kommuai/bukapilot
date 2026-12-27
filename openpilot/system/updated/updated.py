@@ -18,7 +18,7 @@ from openpilot.common.time_helpers import system_time_valid
 from openpilot.common.markdown import parse_markdown
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
-from openpilot.common.hardware import AGNOS, HARDWARE
+from openpilot.common.hardware import AGNOS, HARDWARE, KA2
 
 LOCK_FILE = os.getenv("UPDATER_LOCK_FILE", "/tmp/safe_staging_overlay.lock")
 STAGING_ROOT = os.getenv("UPDATER_STAGING_ROOT", "/data/safe_staging")
@@ -204,22 +204,29 @@ def finalize_update() -> None:
 
 
 def handle_agnos_update() -> None:
-  from openpilot.common.hardware.comma.agnos import flash_agnos_update, get_target_slot_number
+  if KA2:
+    from openpilot.common.hardware.ka2.agnos import flash_agnos_update, get_target_slot_number
+    manifest = "system/hardware/ka2/agnos.json"
+    platform_name = "KA2 AGNOS"
+  else:
+    from openpilot.common.hardware.comma.agnos import flash_agnos_update, get_target_slot_number
+    manifest = "openpilot/common/hardware/comma/agnos.json"
+    platform_name = "AGNOS"
 
   cur_version = HARDWARE.get_os_version()
   updated_version = run(["bash", "-c", r"unset AGNOS_VERSION && source launch_env.sh && \
                           echo -n $AGNOS_VERSION"], OVERLAY_MERGED).strip()
 
-  cloudlog.info(f"AGNOS version check: {cur_version} vs {updated_version}")
+  cloudlog.info(f"{platform_name} version check: {cur_version} vs {updated_version}")
   if cur_version == updated_version:
     return
 
   # prevent an openpilot getting swapped in with a mismatched or partially downloaded agnos
   set_consistent_flag(False)
 
-  cloudlog.info(f"Beginning background installation for AGNOS {updated_version}")
+  cloudlog.info(f"Beginning background installation for {platform_name} {updated_version}")
 
-  manifest_path = os.path.join(OVERLAY_MERGED, "openpilot/system/hardware/comma/agnos.json")
+  manifest_path = os.path.join(OVERLAY_MERGED, manifest)
   if not os.path.isfile(manifest_path):  # releases before the openpilot/ move
     manifest_path = os.path.join(OVERLAY_MERGED, "system/hardware/tici/agnos.json")
   target_slot_number = get_target_slot_number()
@@ -406,7 +413,7 @@ class Updater:
       run([lfs, "pull"] if os.path.isfile(lfs) else ["git", "lfs", "pull"], OVERLAY_MERGED)
 
     # TODO: show agnos download progress
-    if AGNOS:
+    if AGNOS or KA2:
       handle_agnos_update()
 
     # Create the finalized, ready-to-swap update

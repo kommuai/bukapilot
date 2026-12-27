@@ -1,0 +1,32 @@
+[
+  {
+    "name": "rootfs",
+    "url": "https://web.kommu.ai/depot/upload/publicbox/rootfs-9cafe673190ae15db172ef0d3d5437bc36bf66a0add3be86243b0fefc209eccd.simg.xz",
+    "hash": "9cafe673190ae15db172ef0d3d5437bc36bf66a0add3be86243b0fefc209eccd",
+    "hash_raw": "ec480f60eec5bfe69c3c80d94b408addb4c5198f1d7b5d5010b0f3f03a1115c5",
+    "size": 2587926528,
+    "sparse": true,
+    "full_check": false,
+    "has_ab": true
+  },
+  {
+    "name": "boot",
+    "url": "https://web.kommu.ai/depot/upload/publicbox/boot-91df9997ee039f0cd2b183d4509e8222c211943e79e35f7e5b4013e2921a2d9e.img.xz",
+    "hash": "91df9997ee039f0cd2b183d4509e8222c211943e79e35f7e5b4013e2921a2d9e",
+    "hash_raw": "91df9997ee039f0cd2b183d4509e8222c211943e79e35f7e5b4013e2921a2d9e",
+    "size": 268435456,
+    "sparse": false,
+    "full_check": true,
+    "has_ab": true
+  },
+  {
+    "name": "uboot",
+    "url": "https://web.kommu.ai/depot/upload/publicbox/uboot-60e11caa7704c9fa623c79660ae84ca0965f8d8ec2f54ed6c932bc77e05ed9e3.img.xz",
+    "hash": "60e11caa7704c9fa623c79660ae84ca0965f8d8ec2f54ed6c932bc77e05ed9e3",
+    "hash_raw": "60e11caa7704c9fa623c79660ae84ca0965f8d8ec2f54ed6c932bc77e05ed9e3",
+    "size": 8388608,
+    "sparse": false,
+    "full_check": true,
+    "has_ab": true
+  }
+]

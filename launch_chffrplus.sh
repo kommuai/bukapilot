@@ -9,16 +9,41 @@ function agnos_init {
   sudo rm -f /data/etc/NetworkManager/system-connections/*.nmmeta
   rm -f /data/scons_cache/config.lock
 
-  # set success flag for current boot slot
-  sudo abctl --set_success
+  if [ -f /TICI ]; then
+    # set success flag for current boot slot
+    sudo abctl --set_success
 
-  # Check if AGNOS update is required
+    # TODO: do this without udev in AGNOS
+    # udev does this, but sometimes we startup faster
+    sudo chgrp gpu /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0
+    sudo chmod 660 /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0
+  fi
+
+  # Check whether this device needs its platform's AGNOS image.
   if [ "$(< /VERSION)" != "$AGNOS_VERSION" ]; then
-    AGNOS_PY="$DIR/openpilot/common/hardware/comma/agnos.py"
-    MANIFEST="$DIR/openpilot/system/hardware/comma/agnos.json"
-    if "$AGNOS_PY" --verify "$MANIFEST"; then
-      sudo reboot
+    if [ -f /KA2 ]; then
+      AGNOS_PY="$DIR/openpilot/common/hardware/ka2/agnos.py"
+      MANIFEST="$DIR/system/hardware/ka2/agnos.json"
+    else
+      AGNOS_PY="$DIR/openpilot/common/hardware/comma/agnos.py"
+      MANIFEST="$DIR/openpilot/system/hardware/comma/agnos.json"
     fi
+
+    if "$AGNOS_PY" --verify "$MANIFEST"; then
+      if [ -f /KA2 ]; then
+        sudo rm -rf /data/rootfs_overlay
+        python3 /usr/kommu/ws2812.py rainbow || true
+      fi
+      sudo reboot || true
+      return 1
+    fi
+
+    if [ -f /KA2 ]; then
+      "$AGNOS_PY" --swap "$MANIFEST" || return $?
+      sudo reboot || true
+      return 1
+    fi
+
     while true; do
       "$DIR/openpilot/common/hardware/comma/updater" "$AGNOS_PY" "$MANIFEST"
     done
@@ -37,7 +62,6 @@ function launch {
   #    switching branches/forks, which should not be overwritten.
   # 2. The FINALIZED consistent file has to exist, indicating there's an update
   #    that completed successfully and synced to disk.
-
   if [ -f "${DIR}/.overlay_init" ]; then
     find "${DIR}/.git" -newer "${DIR}/.overlay_init" | grep -q '.' 2> /dev/null
     if [ $? -eq 0 ]; then
@@ -51,8 +75,23 @@ function launch {
           mv "$DIR" /data/safe_staging/old_openpilot
           mv "${STAGING_ROOT}/finalized" "$DIR"
           cd "$DIR"
-          # releases before the openpilot/ move can't swap AGNOS on newer AGNOS, use ours
-          [ ! -L system/hardware/tici/agnos.json ] && /data/safe_staging/old_openpilot/openpilot/common/hardware/comma/agnos.py --verify system/hardware/tici/agnos.json && sudo reboot
+
+          # Releases before the nested openpilot/ move may need the new
+          # platform manifest checked with the updater from the old checkout.
+          if [ -f /KA2 ]; then
+            OLD_AGNOS_PY="/data/safe_staging/old_openpilot/system/hardware/ka2/agnos.py"
+            NEW_MANIFEST="$DIR/system/hardware/ka2/agnos.json"
+            if [ -x "$OLD_AGNOS_PY" ] && "$OLD_AGNOS_PY" --verify "$NEW_MANIFEST"; then
+              sudo reboot || true
+              exit 1
+            fi
+          elif [ ! -L system/hardware/tici/agnos.json ]; then
+            OLD_AGNOS_PY="/data/safe_staging/old_openpilot/openpilot/common/hardware/comma/agnos.py"
+            if [ -x "$OLD_AGNOS_PY" ] && "$OLD_AGNOS_PY" --verify system/hardware/tici/agnos.json; then
+              sudo reboot || true
+              exit 1
+            fi
+          fi
 
           echo "Restarting launch script ${LAUNCHER_LOCATION}"
           unset AGNOS_VERSION
@@ -78,17 +117,15 @@ function launch {
   ln -sfn tinygrad_repo/tinygrad tinygrad
 
   # hardware specific init
-  if [ -f /AGNOS ]; then
-    agnos_init
-    # after agnos_init, the AGNOS updater needs NetworkManager. systemd-cat: errors go to the journal
-    until setsid -w systemd-cat -t networkd python3 "$DIR/openpilot/system/networkd.py" < /dev/null; do sleep 1; done &
+  if [ -f /AGNOS ] || [ -f /KA2 ]; then
+    agnos_init || exit $?
   fi
 
   # write tmux scrollback to a file
   tmux capture-pane -pq -S-1000 > /tmp/launch_log
 
   # start manager
-  cd openpilot/system/manager
+  cd openpilot/system/manager || exit $?
   if [ ! -f "$DIR/prebuilt" ]; then
     ./build.py
   fi
