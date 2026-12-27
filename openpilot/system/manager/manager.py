@@ -19,6 +19,7 @@ from openpilot.system.athena.registration import register, UNREGISTERED_DONGLE_I
 from openpilot.common.swaglog import cloudlog, add_file_handler
 from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware.hw import Paths
+from openpilot.common.features import Features
 
 
 def manager_init() -> None:
@@ -69,6 +70,8 @@ def manager_init() -> None:
   params.put_bool("IsTestedBranch", build_metadata.tested_channel, block=True)
   params.put_bool("IsReleaseBranch", build_metadata.release_channel, block=True)
   params.put("HardwareSerial", serial, block=True)
+
+  Features().validate_and_clean_features()
 
   # set dongle id
   reg_res = register(show_spinner=not KA2)

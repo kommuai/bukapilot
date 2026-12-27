@@ -6,6 +6,7 @@ from opendbc.car.structs import car
 from openpilot.common.params import Params
 from openpilot.common.hardware import PC, COMMA_HARDWARE, KA2
 from openpilot.system.manager.process import PythonProcess, NativeProcess, DaemonProcess
+from openpilot.selfdrive.nav.navigationd_policy import has_persistent_nav_stops
 
 WEBCAM = os.getenv("USE_WEBCAM") is not None
 
@@ -58,6 +59,11 @@ def only_onroad(started: bool, params: Params, CP: car.CarParams) -> bool:
 def navigation(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started and params.get_bool("NavigationEnabled")
 
+def run_navigationd(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return KA2 and (has_persistent_nav_stops(params) or (
+    started and (params.get("NavDestination") is not None or params.get_bool("NavHasRoute"))
+  ))
+
 def only_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
   return not started
 
@@ -88,8 +94,8 @@ procs = [
   PythonProcess("timed", "openpilot.system.timed", always_run, enabled=not PC),
 
   PythonProcess("modeld", "openpilot.selfdrive.modeld.modeld", only_onroad),
-  PythonProcess("navd", "openpilot.selfdrive.navigation.navd", navigation),
-  PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation),
+  PythonProcess("navd", "openpilot.selfdrive.navigation.navd", navigation, enabled=not KA2),
+  PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation, enabled=not KA2),
   PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),
 
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),
@@ -106,7 +112,9 @@ procs = [
   PythonProcess("deleter", "openpilot.system.loggerd.deleter", always_run),
   PythonProcess("dmonitoringd", "openpilot.selfdrive.monitoring.dmonitoringd", driverview, enabled=(WEBCAM or not PC)),
   PythonProcess("qcomgpsd", "openpilot.system.qcomgpsd.qcomgpsd", qcomgps, enabled=(COMMA_HARDWARE or KA2)),
+  PythonProcess("appbridged", "openpilot.selfdrive.appbridged.appbridged", always_run, enabled=KA2),
   PythonProcess("indicatord", "openpilot.common.hardware.ka2.status_led.indicatord", always_run, enabled=KA2),
+  PythonProcess("navigationd", "openpilot.selfdrive.nav.navigationd", run_navigationd, enabled=KA2),
   PythonProcess("pandad", "openpilot.selfdrive.pandad.pandad", always_run),
   PythonProcess("paramsd", "openpilot.selfdrive.locationd.paramsd", only_onroad),
   PythonProcess("lagd", "openpilot.selfdrive.locationd.lagd", only_onroad),
