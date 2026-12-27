@@ -1,52 +1,44 @@
 #!/usr/bin/env python3
+import os
 import time
-import json
-import jwt
-from typing import cast
-from pathlib import Path
 
-from datetime import datetime, timedelta, UTC
-from openpilot.common.api import api_get, get_key_pair
 from openpilot.common.params import Params
 from openpilot.common.spinner import Spinner
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.common.hardware import HARDWARE, PC
-from openpilot.common.hardware.hw import Paths
+from openpilot.system.athena import runescapej
 from openpilot.common.swaglog import cloudlog
-
 
 UNREGISTERED_DONGLE_ID = "UnregisteredDevice"
 
 def is_registered_device() -> bool:
   dongle = Params().get("DongleId")
-  return dongle not in (None, UNREGISTERED_DONGLE_ID)
-
+  if dongle is None:
+    return False
+  dongle = dongle.decode("utf8") if isinstance(dongle, bytes) else dongle
+  return dongle != UNREGISTERED_DONGLE_ID
 
 def register(show_spinner=False) -> str | None:
-  """
-  All devices built since March 2024 come with all
-  info stored in /persist/. This is kept around
-  only for devices built before then.
-
-  With a backend update to take serial number instead
-  of dongle ID to some endpoints, this can be removed
-  entirely.
-  """
   params = Params()
 
-  dongle_id: str | None = params.get("DongleId")
-  if dongle_id is None and Path(Paths.persist_root()+"/comma/dongle_id").is_file():
-    # not all devices will have this; added early in comma 3X production (2/28/24)
-    with open(Paths.persist_root()+"/comma/dongle_id") as f:
-      dongle_id = f.read().strip()
+  def _str(val):
+    if val is None:
+      return None
+    return val.decode("utf8") if isinstance(val, bytes) else val
 
-  # Create registration token, in the future, this key will make JWTs directly
-  jwt_algo, private_key, public_key = get_key_pair()
-
-  if not public_key:
+  dongle_id = _str(params.get("DongleId"))
+  # The MetaDrive harness has no device identity or backend credentials. Keep
+  # the normal unregistered-device process gates while avoiding live signup.
+  if os.getenv("SIMULATION") and PC:
     dongle_id = UNREGISTERED_DONGLE_ID
-    cloudlog.warning("missing public key")
-  elif dongle_id is None:
+    params.put("DongleId", dongle_id, block=True)
+    set_offroad_alert("Offroad_UnregisteredHardware", False)
+    return dongle_id
+
+  # Only DongleId is used for "already registered"; IMEI/HardwareSerial are written after first registration
+  needs_registration = dongle_id is None or dongle_id == UNREGISTERED_DONGLE_ID
+
+  if needs_registration:
     if show_spinner:
       spinner = Spinner()
       spinner.update("registering device")
@@ -65,26 +57,21 @@ def register(show_spinner=False) -> str | None:
       if time.monotonic() - start_time > 60 and show_spinner:
         spinner.update(f"registering device - serial: {serial}, IMEI: {imei}")
 
+    params.put("IMEI", imei)
+    params.put("HardwareSerial", serial)
+
     backoff = 0
     start_time = time.monotonic()
     while True:
       try:
-        register_token = jwt.encode({'register': True, 'exp': datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=1)},
-                                    cast(str, private_key), algorithm=jwt_algo)
-        cloudlog.info("getting pilotauth")
-        resp = api_get("v2/pilotauth/", method='POST', timeout=15,
-                       imei=imei, imei2="", serial=serial, public_key=public_key, register_token=register_token)
-
-        if resp.status_code in (402, 403):
-          cloudlog.info(f"Unable to register device, got {resp.status_code}")
+        cloudlog.info("registering device with backend")
+        resp = runescapej.register_user(imei, serial)
+        if resp is None:
+          cloudlog.info("Unable to register device, registration returned None")
           dongle_id = UNREGISTERED_DONGLE_ID
         else:
-          dongleauth = json.loads(resp.text)
-          dongle_id = dongleauth["dongle_id"]
+          dongle_id = resp
         break
-      except NotImplementedError:
-        # dependency issues with PyJWT will hang the registration test in backoff loop otherwise
-        raise
       except Exception:
         cloudlog.exception("failed to authenticate")
         backoff = min(backoff + 1, 15)

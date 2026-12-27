@@ -130,6 +130,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"LoggerdRotateState", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, STRING, "committed"}},
     {"LoggerdSegment", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, INT, "0"}},
     {"LoggerdSegmentEpoch", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, INT, "0"}},
+    {"RsjSession", {PERSISTENT, STRING}},
     {"SnoozeUpdate", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, BOOL}},
     {"SideCameraAvailability", {CLEAR_ON_MANAGER_START, JSON,
                                 "{\"frontLeftCameraState\":false,\"frontRightCameraState\":false,\"backLeftCameraState\":false,\"backRightCameraState\":false}"}},

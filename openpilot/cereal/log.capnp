@@ -2746,7 +2746,8 @@ struct Event {
     temperatureSensor2DEPRECATED @123 :SensorEventData;
     driverMonitoringStateDEPRECATED @71 :DriverMonitoringStateDEPRECATED;
     gpsNMEADEPRECATED @3 :GPSNMEAData;
-    uploaderStateDEPRECATED @79 :UploaderState;
+    # Kommu uploader status, retained at the upstream deprecated field's wire ordinal.
+    uploaderState @79 :UploaderState;
     navInstruction @82 :NavInstruction;
     navRoute @83 :NavRoute;
     navThumbnailDEPRECATED @84 :Thumbnail;

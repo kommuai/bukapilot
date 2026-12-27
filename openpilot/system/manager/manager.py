@@ -71,7 +71,7 @@ def manager_init() -> None:
   params.put("HardwareSerial", serial, block=True)
 
   # set dongle id
-  reg_res = register(show_spinner=True)
+  reg_res = register(show_spinner=not KA2)
   if reg_res:
     dongle_id = reg_res
   else:
