@@ -299,7 +299,7 @@ SConscript([
   'openpilot/system/loggerd/SConscript',
 ])
 
-if arch == "comma_arm64":
+if arch in ("comma_arm64", "larch64"):
   SConscript(['openpilot/system/camerad/SConscript'])
 
 # Build selfdrive

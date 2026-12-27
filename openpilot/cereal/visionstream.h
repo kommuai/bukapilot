@@ -2,9 +2,7 @@
 
 #include "msgq/visionipc/visionbuf.h"
 
-enum VisionStreamValues : VisionStreamType {
-  VISION_STREAM_NARROW_ROAD = 0,
-  VISION_STREAM_CABIN = 1,
-  VISION_STREAM_WIDE_ROAD = 2,
-  VISION_STREAM_MAP = 3,
-};
+// Keep the upstream camera names as aliases for the legacy VisionIPC stream
+// ids. msgq owns the shared IDs, including the Kommu side-camera streams.
+constexpr VisionStreamType VISION_STREAM_NARROW_ROAD = VISION_STREAM_ROAD;
+constexpr VisionStreamType VISION_STREAM_CABIN = VISION_STREAM_DRIVER;

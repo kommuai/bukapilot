@@ -128,6 +128,11 @@ name = "Camerad"
 run = "./openpilot/system/camerad/test/test_camerad.py"
 timeout-minutes = 1.5
 
+[[jobs.camerad.steps]]
+name = "KA2 camera phase"
+run = "./openpilot/system/camerad/test/test_camerad_ka2.py"
+timeout-minutes = 1.5
+
 [jobs.sensord]
 runs-on = "up-mici"
 timeout-minutes = 35
