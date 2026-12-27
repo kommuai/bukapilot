@@ -23,6 +23,27 @@ from openpilot.selfdrive.modeld.parse_model_outputs import sigmoid, safe_exp
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 MODEL_PKL_PATH = MODELS_DIR / 'dmonitoring_model_tinygrad.pkl'
 METADATA_PATH = MODELS_DIR / 'dmonitoring_model_metadata.pkl'
+DMONITORING_RKNN_PATH = MODELS_DIR / 'dmonitoring_model.rknn'
+
+
+def _use_rknn_dmonitoring() -> bool:
+  """Select the optional RKNN backend on KA2, with an explicit override."""
+  if KA2:
+    return os.getenv("KA2_RKNN_ENABLE", "0").strip() == "1"
+  if os.getenv('USE_RKNN', '').strip() == '0' or os.getenv('USE_RKNN_DM', '').strip() == '0':
+    return False
+  requested = os.getenv('DMONITORING_BACKEND', '').lower()
+  if not requested and os.getenv('USE_RKNN_DM') == '1':
+    requested = 'rknn'
+  if requested in ('tinygrad', 'tg'):
+    return False
+  if requested == 'rknn':
+    if not DMONITORING_RKNN_PATH.exists() or DMONITORING_RKNN_PATH.stat().st_size <= 1024:
+      raise FileNotFoundError(f"RKNN backend selected but model is absent or still an LFS pointer: {DMONITORING_RKNN_PATH}")
+    return True
+  if requested not in ('', 'auto'):
+    raise ValueError(f"Unknown DMONITORING_BACKEND={requested!r}; expected auto, tinygrad, or rknn")
+  return KA2 and DMONITORING_RKNN_PATH.exists() and DMONITORING_RKNN_PATH.stat().st_size > 1024
 
 
 class ModelInputWarper:
@@ -96,6 +117,76 @@ class ModelState:
     return output, t2 - t1
 
 
+class ModelStateRKNN:
+  """RKNN inference using upstream camera preprocessing and output contracts."""
+  def __init__(self, cam_w: int, cam_h: int):
+    jits = load_oob(MODEL_PKL_PATH)
+    self.input_shapes = jits['metadata']['input_shapes']
+    self.output_slices = pickle.loads(base64.b64decode(jits['metadata']['metadata']['output_slices']))
+    output_shape, _, _ = jits['output_specs']['outputs']
+    self.numpy_inputs = {'calib': np.zeros(self.input_shapes['calib'], dtype=np.float32)}
+    self.warper = ModelInputWarper(cam_w, cam_h, jits['input_specs']['input_img'][2])
+    self.output_size = int(np.prod(output_shape))
+    self.direct = None
+    if KA2:
+      from openpilot.selfdrive.modeld.ka2_dm import DirectMonitoring
+      self.direct = DirectMonitoring(DMONITORING_RKNN_PATH, self.input_shapes, self.output_size, cam_w, cam_h)
+      cloudlog.info("KA2 driver monitoring using direct FP16 inputs, %d outputs", self.output_size)
+      return
+    self._rknn_cpp = None
+    self._rknn = None
+    try:
+      from selfdrive.modeld.runners.dmonitoring_rknnmodel_pyx import DMonitoringRKNNRunnerCpp
+      self._rknn_cpp = DMonitoringRKNNRunnerCpp(str(DMONITORING_RKNN_PATH), self.output_size)
+      cloudlog.warning("dmonitoringmodeld RKNN: using C++ runner (NPU cores 0+1)")
+    except (ImportError, ModuleNotFoundError) as e:
+      cloudlog.warning("dmonitoringmodeld RKNN: C++ extension unavailable (%s), trying rknnlite", e)
+      from openpilot.selfdrive.modeld.runners.dmonitoring_rknn import DMonitoringRKNNRunner
+      metadata = {'input_shapes': self.input_shapes, 'output_slices': self.output_slices}
+      self._rknn = DMonitoringRKNNRunner(MODELS_DIR, metadata, tuple(output_shape))
+
+  def run(self, buf: VisionBuf, calib: np.ndarray, transform: np.ndarray) -> tuple[np.ndarray, float]:
+    if self.direct is not None:
+      return self.direct.run(buf, calib, transform, self.warper)
+    self.numpy_inputs['calib'][0, :] = calib
+    input_img = self.warper.run(buf, transform).numpy().reshape(self.input_shapes['input_img'])
+    t1 = time.perf_counter()
+    if self._rknn_cpp is not None:
+      output = self._rknn_cpp.run(input_img, self.numpy_inputs['calib'])
+      gpu_time = self._rknn_cpp.get_run_us() / 1e6
+    else:
+      output = self._rknn.run(input_img, self.numpy_inputs['calib'])
+      gpu_time = time.perf_counter() - t1
+    return np.asarray(output, dtype=np.float32).reshape(-1), gpu_time
+
+def slice_outputs(model_outputs, output_slices):
+  return  {k: model_outputs[np.newaxis, v] for k,v in output_slices.items()}
+
+def parse_model_output(model_output):
+  parsed = {}
+  parsed['wheel_on_right'] = sigmoid(model_output['wheel_on_right'])
+  for ds_suffix in ['lhd', 'rhd']:
+    face_descs = model_output[f'face_descs_{ds_suffix}']
+    parsed[f'face_descs_{ds_suffix}'] = face_descs[:, :-6]
+    parsed[f'face_descs_{ds_suffix}_std'] = safe_exp(face_descs[:, -6:])
+    for key in ['face_prob', 'left_eye_prob', 'right_eye_prob','left_blink_prob', 'right_blink_prob', 'sunglasses_prob', 'using_phone_prob', 'sleep_prob']:
+      parsed[f'{key}_{ds_suffix}'] = sigmoid(model_output[f'{key}_{ds_suffix}'])
+  return parsed
+
+def fill_driver_data(msg, model_output, ds_suffix):
+  msg.faceOrientation = model_output[f'face_descs_{ds_suffix}'][0, :3].tolist()
+  msg.faceOrientationStd = model_output[f'face_descs_{ds_suffix}_std'][0, :3].tolist()
+  msg.facePosition = model_output[f'face_descs_{ds_suffix}'][0, 3:5].tolist()
+  msg.facePositionStd = model_output[f'face_descs_{ds_suffix}_std'][0, 3:5].tolist()
+  msg.faceProb = model_output[f'face_prob_{ds_suffix}'][0, 0].item()
+  msg.leftEyeProb = model_output[f'left_eye_prob_{ds_suffix}'][0, 0].item()
+  msg.rightEyeProb = model_output[f'right_eye_prob_{ds_suffix}'][0, 0].item()
+  msg.leftBlinkProb = model_output[f'left_blink_prob_{ds_suffix}'][0, 0].item()
+  msg.rightBlinkProb = model_output[f'right_blink_prob_{ds_suffix}'][0, 0].item()
+  msg.sunglassesProb = model_output[f'sunglasses_prob_{ds_suffix}'][0, 0].item()
+  msg.phoneProb = model_output[f'using_phone_prob_{ds_suffix}'][0, 0].item()
+  msg.sleepProb = model_output[f'sleep_prob_{ds_suffix}'][0, 0].item()
+
 def get_driverstate_packet(model_output, frame_id: int, location_ts: int, exec_time: float, gpu_exec_time: float):
   msg = messaging.new_message('driverStateV2', valid=True)
   ds = msg.driverStateV2
@@ -121,7 +212,16 @@ def main():
   assert cam_w is not None and cam_h is not None
   cloudlog.warning(f"connected with buffer size: {vipc_client.buffer_len}")
 
-  model = ModelState(cam_w, cam_h)
+  if KA2 and _use_rknn_dmonitoring():
+    from openpilot.selfdrive.modeld.ka2.npu_model import DMonitoringStateKA2
+    cloudlog.warning("using KA2 CPU-warp/RKNN dmonitoring backend")
+    model = DMonitoringStateKA2(cam_w, cam_h)
+  elif _use_rknn_dmonitoring():
+    cloudlog.warning("using RKNN dmonitoring backend")
+    model = ModelStateRKNN(cam_w, cam_h)
+  else:
+    cloudlog.warning("using upstream Tinygrad dmonitoring backend")
+    model = ModelState(cam_w, cam_h)
   cloudlog.warning("models loaded, dmonitoringmodeld starting")
 
   sm = SubMaster(["extrinsicsCalibration"])

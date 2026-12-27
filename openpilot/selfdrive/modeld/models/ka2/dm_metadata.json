@@ -1,0 +1,88 @@
+{
+ "modelo": "dmonitoring_model.onnx de openpilot 1.0",
+ "sha256_onnx": "107163fb8f7846310db4e4b1a2354dd9cd19ef707647463225c8049c3b5c2af0",
+ "model_checkpoint": "524275eb-481a-4ac6-a68e-7196544e5407",
+ "output_slices": {
+  "face_descs_lhd": [
+   0,
+   12
+  ],
+  "face_prob_lhd": [
+   12,
+   13
+  ],
+  "left_eye_prob_lhd": [
+   13,
+   14
+  ],
+  "right_eye_prob_lhd": [
+   14,
+   15
+  ],
+  "sunglasses_prob_lhd": [
+   15,
+   16
+  ],
+  "left_blink_prob_lhd": [
+   16,
+   17
+  ],
+  "right_blink_prob_lhd": [
+   17,
+   18
+  ],
+  "using_phone_prob_lhd": [
+   18,
+   19
+  ],
+  "sleep_prob_lhd": [
+   19,
+   20
+  ],
+  "face_descs_rhd": [
+   20,
+   32
+  ],
+  "face_prob_rhd": [
+   32,
+   33
+  ],
+  "left_eye_prob_rhd": [
+   33,
+   34
+  ],
+  "right_eye_prob_rhd": [
+   34,
+   35
+  ],
+  "sunglasses_prob_rhd": [
+   35,
+   36
+  ],
+  "left_blink_prob_rhd": [
+   36,
+   37
+  ],
+  "right_blink_prob_rhd": [
+   37,
+   38
+  ],
+  "using_phone_prob_rhd": [
+   38,
+   39
+  ],
+  "sleep_prob_rhd": [
+   39,
+   40
+  ],
+  "wheel_on_right": [
+   40,
+   41
+  ],
+  "features": [
+   41,
+   553
+  ]
+ },
+ "output_size": 553
+}

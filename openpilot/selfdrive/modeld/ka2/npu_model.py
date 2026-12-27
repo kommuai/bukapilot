@@ -192,3 +192,46 @@ class ModelStateKA2:
     self.feat_hist[:] = 0
     self.prev_desire[:] = 0
     self.img_pos = IMG_HIST - 1
+
+
+class DMonitoringStateKA2:
+  """Monitoreo del conductor de 1.0 en el NPU. Misma salida que ModelState de dmonitoringmodeld.py."""
+  def __init__(self, cam_w: int, cam_h: int):
+    meta = json.loads((MODELS_DIR / 'dm_metadata.json').read_text())
+    self.output_slices = {k: slice(a, b) for k, (a, b) in meta['output_slices'].items()}
+    self.lib = _load_lib()
+    self.lib.rkr_set_u8_lut.restype = None
+    self.lib.rkr_set_u8_lut.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    self.lib.rkr_warp_dm.restype = None
+    self.lib.rkr_warp_dm.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    self.model = NpuModel(self.lib, MODELS_DIR / 'dmonitoring_fp16.rknn', int(os.getenv('KA2_NPU_MASK_DM', '4')))
+    assert set(self.model.inputs) == {'permute_1', 'calib'}, self.model.inputs
+    assert set(self.model.outputs) == {'outputs'}, self.model.outputs
+    assert self.model.outputs['outputs'].size == meta['output_size']
+    self.cam_w, self.cam_h = cam_w, cam_h
+    self.img = np.zeros((16, 240, 360), dtype=np.uint8)
+    # el modelo hace uint8 -> float16 / 255 en float16: misma tabla
+    self.lut = (np.arange(256).astype(np.float16) / np.float16(255)).view(np.uint16).copy()
+    self.calib = np.zeros((1, 3), dtype=np.float32)
+    self.m_inv = np.zeros((3, 3), dtype=np.float32)
+    self.numpy_inputs = {'calib': self.calib}
+
+  def run(self, buf, calib: np.ndarray, transform: np.ndarray) -> tuple[np.ndarray, float]:
+    import time
+    t1 = time.perf_counter()
+    self.calib[0, :] = calib
+    self.m_inv[:] = transform
+    if isinstance(buf, np.ndarray):
+      data, w, h, stride = buf, self.cam_w, self.cam_h, self.cam_w
+    else:
+      data, w, h, stride = np.frombuffer(buf.data, dtype=np.uint8), buf.width, buf.height, buf.stride
+    self.lib.rkr_warp_dm(data.ctypes.data, w, h, stride, _ptr(self.m_inv), _ptr(self.img))
+    k, _ = self.model.inputs['permute_1']
+    self.lib.rkr_set_u8_lut(self.model.h, k, _ptr(self.img), _ptr(self.lut))
+    self.model.set_f32('calib', self.calib)
+    self.model.run()
+    return self.model.outputs['outputs'].copy(), time.perf_counter() - t1
+
+  def warmup(self) -> None:
+    frame = np.zeros(self.cam_w * self.cam_h * 3 // 2, dtype=np.uint8)
+    self.run(frame, np.zeros(3, dtype=np.float32), np.eye(3, dtype=np.float32))
