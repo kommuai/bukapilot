@@ -72,6 +72,10 @@ _services: dict[str, tuple] = {
   "backLeftCameraState": (True, 20.),
   "backRightCameraState": (True, 20.),
   "cabinEncodeIdx": (False, 20., 1),
+  "sideFrontLeftEncodeIdx": (False, 20., 1),
+  "sideFrontRightEncodeIdx": (False, 20., 1),
+  "sideBackLeftEncodeIdx": (False, 20., 1),
+  "sideBackRightEncodeIdx": (False, 20., 1),
   "driverStateV2": (True, 20., 10),
   "driverMonitoringState": (True, 20., 10),
   "wideRoadEncodeIdx": (False, 20., 1),
@@ -88,6 +92,10 @@ _services: dict[str, tuple] = {
   "cabinEncodeData": (False, 20., None, QueueSize.BIG),
   "wideRoadEncodeData": (False, 20., None, QueueSize.BIG),
   "qNarrowRoadEncodeData": (False, 20., None, QueueSize.BIG),
+  "sideFrontLeftEncodeData": (False, 20., None, QueueSize.BIG),
+  "sideFrontRightEncodeData": (False, 20., None, QueueSize.BIG),
+  "sideBackLeftEncodeData": (False, 20., None, QueueSize.BIG),
+  "sideBackRightEncodeData": (False, 20., None, QueueSize.BIG),
 
   # debug
   "uiDebug": (True, 0., 1),

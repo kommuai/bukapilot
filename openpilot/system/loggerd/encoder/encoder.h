@@ -26,6 +26,7 @@ public:
   virtual int encode_frame(VisionBuf* buf, VisionIpcBufExtra *extra) = 0;
   virtual void encoder_open() = 0;
   virtual void encoder_close() = 0;
+  virtual void set_segment_num(int segment_num) {}
   virtual void set_bitrate(int bitrate) = 0;
   virtual void request_keyframe() = 0;
 
@@ -42,5 +43,4 @@ private:
   // total frames encoded
   int cnt = 0;
   std::unique_ptr<PubMaster> pm;
-  std::vector<capnp::byte> msg_cache;
 };

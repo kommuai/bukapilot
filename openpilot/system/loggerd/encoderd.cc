@@ -1,4 +1,9 @@
 #include <cassert>
+#include <algorithm>
+#include <chrono>
+#include <set>
+#include <string>
+#include <thread>
 #ifdef __COMMA_HARDWARE__
 #include <exception>
 #include <stdexcept>
@@ -10,15 +15,48 @@
 #include "system/loggerd/loggerd.h"
 #include "system/loggerd/encoder/jpeg_encoder.h"
 
-#ifdef __COMMA_HARDWARE__
+#if defined(RK3588)
+#include "msgq/visionipc/frame_lease.h"
+#endif
+
+#if defined(__TICI__) || defined(QCOM2)
 #include "system/loggerd/encoder/v4l_encoder.h"
 #define Encoder V4LEncoder
+#elif defined(RK3588)
+#include "system/loggerd/encoder/mpp_encoder.h"
+#define Encoder MppEncoder
 #else
 #include "system/loggerd/encoder/ffmpeg_encoder.h"
 #define Encoder FfmpegEncoder
 #endif
 
 ExitHandler do_exit;
+
+#if defined(RK3588)
+class FrameLeaseAckGuard {
+public:
+  FrameLeaseAckGuard(VisionIpcFrameLeaseClient *lease_client, uint32_t frame_id, uint64_t lease_generation)
+      : client(lease_client), frame_id(frame_id), generation(lease_generation) {}
+  ~FrameLeaseAckGuard() {
+    if (client && !client->acknowledge(frame_id, generation)) {
+      LOGE("failed to acknowledge camera DMA-BUF frame=%u generation=%llu",
+           frame_id, static_cast<unsigned long long>(generation));
+      do_exit = true;
+    }
+  }
+
+private:
+  VisionIpcFrameLeaseClient *client;
+  uint32_t frame_id;
+  uint64_t generation;
+};
+#endif
+
+VisionStreamType encoder_input_stream(const LogCameraInfo &cam_info) {
+  // Live streaming uses the copied camera stream so it does not compete with
+  // the recording encoder for the camera's single DMA-BUF lease session.
+  return cam_info.encoder_infos.front().is_live ? cam_info.stream_type : cam_info.encoder_stream_type;
+}
 
 struct EncoderdState {
   int max_waiting = 0;
@@ -70,7 +108,27 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
 
   std::vector<std::unique_ptr<Encoder>> encoders;
 
-  VisionIpcClient vipc_client = VisionIpcClient("camerad", cam_info.stream_type, false);
+  const VisionStreamType input_stream_type = encoder_input_stream(cam_info);
+  [[maybe_unused]] const bool frame_lease_enabled = input_stream_type != cam_info.stream_type;
+  VisionIpcClient vipc_client = VisionIpcClient(cam_info.vision_ipc_server, input_stream_type, false);
+  bool vipc_preconnected = false;
+#if defined(RK3588)
+  VisionIpcFrameLeaseClient frame_lease_client;
+  if (frame_lease_enabled) {
+    while (!do_exit && !vipc_client.connect(false)) util::sleep_for(100);
+    if (do_exit) return;
+    vipc_preconnected = true;
+    for (int i = 0; i < 4; ++i) {
+      VisionIpcBufExtra stale_extra = {};
+      if (vipc_client.recv(&stale_extra, 10) == nullptr) break;
+    }
+    while (!do_exit && !frame_lease_client.connect(cam_info.stream_type)) util::sleep_for(100);
+    if (do_exit) {
+      (void)frame_lease_client.stop_cleanly();
+      return;
+    }
+  }
+#endif
 
   std::unique_ptr<JpegEncoder> jpeg_encoder;
 
@@ -78,7 +136,9 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
 
   int cur_seg = 0;
   while (!do_exit) {
-    if (!vipc_client.connect(false)) {
+    if (vipc_preconnected) {
+      vipc_preconnected = false;
+    } else if (!vipc_client.connect(false)) {
       util::sleep_for(5);
       continue;
     }
@@ -103,13 +163,28 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
     bool lagging = false;
     bool subscribed = false;
     int frames_waited = 0;
+    auto last_frame_seen = std::chrono::steady_clock::now();
     while (!do_exit) {
       VisionIpcBufExtra extra;
       VisionBuf* buf = vipc_client.recv(&extra);
-      if (buf == nullptr) continue;
+      if (buf == nullptr) {
+        if (std::chrono::steady_clock::now() - last_frame_seen > std::chrono::seconds(3)) {
+          LOGE("encoder %s reconnecting after camera stream stalled", cam_info.thread_name);
+          break;
+        }
+        continue;
+      }
+      last_frame_seen = std::chrono::steady_clock::now();
+
+#if defined(RK3588)
+      const bool current_lease = frame_lease_enabled && extra.lease_generation == frame_lease_client.generation();
+      FrameLeaseAckGuard frame_lease_ack(current_lease ? &frame_lease_client : nullptr,
+                                         extra.frame_id, extra.lease_generation);
+      if (frame_lease_enabled && !current_lease) continue;
+#endif
 
       // detect loop around and drop the frames
-      if (buf->get_frame_id() != extra.frame_id) {
+      if (extra.valid && buf->get_frame_id() != extra.frame_id) {
         if (!lagging) {
           LOGE("encoder %s lag  buffer id: %" PRIu64 " extra id: %d", cam_info.thread_name, buf->get_frame_id(), extra.frame_id);
           lagging = true;
@@ -158,7 +233,18 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
         jpeg_encoder->pushThumbnail(buf, extra);
       }
     }
+#if defined(RK3588)
+    if (!do_exit && frame_lease_enabled && !frame_lease_client.renew_session()) {
+      LOGE("encoder %s failed to renew DMA-BUF lease after VisionIPC reconnect", cam_info.thread_name);
+      do_exit = true;
+    }
+#endif
   }
+#if defined(RK3588)
+  if (frame_lease_enabled && !frame_lease_client.stop_cleanly()) {
+    LOGW("encoder %s could not cleanly close DMA-BUF lease session", cam_info.thread_name);
+  }
+#endif
 }
 
 template <size_t N>
@@ -167,7 +253,7 @@ void encoderd_thread(const LogCameraInfo (&cameras)[N]) {
 
   std::set<VisionStreamType> streams;
   while (!do_exit) {
-    streams = VisionIpcClient::getAvailableStreams("camerad", false);
+    streams = VisionIpcClient::getAvailableStreams(cameras[0].vision_ipc_server, false);
     if (!streams.empty()) {
       break;
     }
@@ -176,12 +262,11 @@ void encoderd_thread(const LogCameraInfo (&cameras)[N]) {
 
   if (!streams.empty()) {
     std::vector<std::thread> encoder_threads;
-    for (auto stream : streams) {
-      auto it = std::find_if(std::begin(cameras), std::end(cameras),
-                             [stream](auto &cam) { return cam.stream_type == stream; });
-      assert(it != std::end(cameras));
-      ++s.max_waiting;
-      encoder_threads.push_back(std::thread(encoder_thread, &s, *it));
+    for (const auto &camera : cameras) {
+      const VisionStreamType input_stream = encoder_input_stream(camera);
+      if (!streams.count(input_stream)) continue;
+      if (camera.sync_cameras) ++s.max_waiting;
+      encoder_threads.push_back(std::thread(encoder_thread, &s, camera));
     }
 
     for (auto &t : encoder_threads) t.join();
@@ -235,7 +320,9 @@ int main(int argc, char* argv[]) {
       LOGE("Argument '%s' is not supported", arg1.c_str());
     }
   } else {
+    std::thread side_encoder_thread([] { encoderd_thread(side_cameras_logged); });
     encoderd_thread(cameras_logged);
+    side_encoder_thread.join();
   }
   return 0;
 }

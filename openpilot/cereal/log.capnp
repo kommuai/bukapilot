@@ -2612,6 +2612,11 @@ struct Event {
     frontRightCameraState @155 :FrameData;
     backLeftCameraState @156 :FrameData;
     backRightCameraState @157 :FrameData;
+    sideFrontLeftEncodeIdx @158 :EncodeIndex;
+    sideFrontRightEncodeIdx @159 :EncodeIndex;
+    sideBackLeftEncodeIdx @160 :EncodeIndex;
+    sideBackRightEncodeIdx @161 :EncodeIndex;
+
     livestreamNarrowRoadEncodeIdx @117 :EncodeIndex;
     livestreamWideRoadEncodeIdx @118 :EncodeIndex;
     livestreamCabinEncodeIdx @119 :EncodeIndex;
@@ -2649,6 +2654,10 @@ struct Event {
     cabinEncodeData @87 :EncodeData;
     wideRoadEncodeData @88 :EncodeData;
     qNarrowRoadEncodeData @89 :EncodeData;
+    sideFrontLeftEncodeData @162 :EncodeData;
+    sideFrontRightEncodeData @163 :EncodeData;
+    sideBackLeftEncodeData @164 :EncodeData;
+    sideBackRightEncodeData @165 :EncodeData;
     alertDebug @133 :DebugAlert;
 
     livestreamNarrowRoadEncodeData @120 :EncodeData;

@@ -127,8 +127,15 @@ void VideoWriter::write(uint8_t *data, int len, long long timestamp, bool codecc
       pkt.stream_index = this->out_stream->index;
 
       enum AVRounding rnd = static_cast<enum AVRounding>(AV_ROUND_NEAR_INF|AV_ROUND_PASS_MINMAX);
-      pkt.pts = pkt.dts = av_rescale_q_rnd(timestamp, in_timebase, ofmt_ctx->streams[0]->time_base, rnd);
+      int64_t dts = av_rescale_q_rnd(timestamp, in_timebase, ofmt_ctx->streams[0]->time_base, rnd);
       pkt.duration = av_rescale_q(50*1000, in_timebase, ofmt_ctx->streams[0]->time_base);
+
+      // Mpegts muxer requires strictly monotonic DTS; encoder (e.g. V4L2) may output B-frames out of order
+      if (last_video_dts >= 0 && dts <= last_video_dts) {
+        dts = last_video_dts + 1;
+      }
+      last_video_dts = dts;
+      pkt.pts = pkt.dts = dts;
 
       if (keyframe) {
         pkt.flags |= AV_PKT_FLAG_KEY;
@@ -221,16 +228,22 @@ void VideoWriter::process_remaining_audio() {
 
 VideoWriter::~VideoWriter() {
   if (this->remuxing) {
-    if (this->audio_codec_ctx) {
-      process_remaining_audio();
-      encode_and_write_audio_frame(NULL); // flush encoder
-      avcodec_free_context(&this->audio_codec_ctx);
+    // A segment can end before the encoder produces its first keyframe. In
+    // that case no codec header was written, so FFmpeg's muxer has no valid
+    // stream state to flush or trailer. Discard buffered audio and just close
+    // the allocated output context.
+    if (this->header_written) {
+      if (this->audio_codec_ctx) {
+        process_remaining_audio();
+        encode_and_write_audio_frame(NULL); // flush encoder
+      }
+      int err = av_write_trailer(this->ofmt_ctx);
+      if (err != 0) LOGE("av_write_trailer failed %d", err);
     }
-    int err = av_write_trailer(this->ofmt_ctx);
-    if (err != 0) LOGE("av_write_trailer failed %d", err);
+    if (this->audio_codec_ctx) avcodec_free_context(&this->audio_codec_ctx);
     avcodec_free_context(&this->codec_ctx);
     if (this->audio_frame) av_frame_free(&this->audio_frame);
-    err = avio_closep(&this->ofmt_ctx->pb);
+    int err = avio_closep(&this->ofmt_ctx->pb);
     if (err != 0) LOGE("avio_closep failed %d", err);
     avformat_free_context(this->ofmt_ctx);
   } else {
