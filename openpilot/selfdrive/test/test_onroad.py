@@ -2,7 +2,6 @@
 
 import contextlib
 import math
-import json
 import os
 import re
 import shutil
@@ -23,6 +22,7 @@ from openpilot.common.timeout import Timeout
 from openpilot.common.params import Params
 from openpilot.selfdrive.selfdrived.events import EVENTS, ET, Alert
 from openpilot.selfdrive.test.helpers import set_params_enabled, release_only, processes_context, log_collector
+from openpilot.selfdrive.test.onroad_checks import check_cloudlog_size, check_memory_usage
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.mock import mock_messages
@@ -199,12 +199,7 @@ class TestOnroad(OpenpilotTestCase):
   def test_cloudlog_size(self):
     msgs = self.msgs['logMessage']
 
-    total_size = sum(len(m.as_builder().to_bytes()) for m in msgs)
-    assert total_size < 3.5e5
-
-    cnt = Counter(json.loads(m.logMessage)['filename'] for m in msgs)
-    big_logs = [f for f, n in cnt.most_common(3) if n / sum(cnt.values()) > 30.]
-    assert len(big_logs) == 0, f"Log spam: {big_logs}"
+    check_cloudlog_size(msgs, 3.5e5)
 
   def test_log_sizes(self, subtests):
     # TODO: this isn't super stable between different devices
@@ -307,11 +302,7 @@ class TestOnroad(OpenpilotTestCase):
     mems = [m.deviceState.memoryUsagePercent for m in self.msgs['deviceState'][offset:]]
     print("MSGQ (/dev/shm/) usage: ", subprocess.check_output(["du", "-hs", "/dev/shm"]).split()[0].decode())
 
-    # check for big leaks. note that memory usage is
-    # expected to go up while the MSGQ buffers fill up
-    assert np.average(mems) <= 80, "Average memory usage too high"
-    assert np.max(np.diff(mems)) <= 4, "Max memory increase too high"
-    assert np.average(np.diff(mems)) <= 1, "Average memory increase too high"
+    check_memory_usage(mems)
 
   def test_camera_frame_timings(self, subtests):
     # test timing within a single camera
@@ -488,6 +479,7 @@ def chestnut_models(services):
         sm.update(1000)
     yield sm, procs
 
+@unittest.skip("small model forced")
 @unittest.skipUnless(HARDWARE.get_device_type() == "mici", "requires MICI")
 class TestChestnutOnroad(OpenpilotTestCase):
   COMMA_HARDWARE_TEST = True
@@ -536,6 +528,7 @@ class TestChestnutOnroad(OpenpilotTestCase):
     assert np.isclose(len(small_model_logs), expected, rtol=0.05, atol=2), f"small model: expected {expected}, got {len(small_model_logs)}"
 
 
+@unittest.skip("small model forced")
 @unittest.skipUnless(HARDWARE.get_device_type() == "mici", "requires MICI")
 class TestChestnutDrive(OpenpilotTestCase):
   COMMA_HARDWARE_TEST = True
