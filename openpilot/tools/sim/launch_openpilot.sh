@@ -13,6 +13,10 @@ if [[ "$CI" ]]; then
 fi
 
 python3 -c "from openpilot.selfdrive.test.helpers import set_params_enabled; set_params_enabled()"
+# Simulator instances have no device identity. Seed a local ID so manager
+# startup exercises the normal process lifecycle without attempting Kommu
+# device registration against the live service.
+python3 -c "from openpilot.common.params import Params; Params().put('DongleId', 'UnregisteredDevice', block=True)"
 
 SCRIPT_DIR=$(dirname "$0")
 OPENPILOT_DIR=$SCRIPT_DIR/../../
