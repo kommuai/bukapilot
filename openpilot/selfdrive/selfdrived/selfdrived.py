@@ -129,6 +129,9 @@ class SelfdriveD:
     self.events_prev = []
     self.logged_comm_issue = None
     self.not_running_prev = None
+    self._personality_from_gap = self.CP.openpilotLongitudinalControl and (
+      self.CP.brand in ("byd", "chery", "dnga", "proton")
+    )
     self.personality = self._personality_param = self.params.get("LongitudinalPersonality", return_default=True)
     self.recalibrating_seen = False
     self.startup_cruise_checked = False
@@ -472,8 +475,14 @@ class SelfdriveD:
       if self.sm['modelV2'].frameDropPerc > 1 and not big_model_settling:
         self.events.add(EventName.modeldLagging)
 
-    # Decrement personality on distance button press
-    if self.CP.openpilotLongitudinalControl:
+    if self._personality_from_gap:
+      # The car state writes the personality selected by the HUD gap.
+      personality = self._personality_param
+      if personality != self.personality:
+        self.personality = personality
+        self.events.add(EventName.personalityChanged)
+    elif self.CP.openpilotLongitudinalControl:
+      # Decrement personality on distance button press.
       if any(not be.pressed and be.type == ButtonType.gapAdjustCruise for be in CS.buttonEvents):
         self.personality = (self.personality - 1) % 3
         self.params.put('LongitudinalPersonality', self.personality)
@@ -590,7 +599,9 @@ class SelfdriveD:
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
       personality = self.params.get("LongitudinalPersonality", return_default=True)
       if personality != self._personality_param:
-        self.personality = self._personality_param = personality
+        self._personality_param = personality
+        if not self._personality_from_gap:
+          self.personality = personality
       time.sleep(0.1)
 
   def run(self):
