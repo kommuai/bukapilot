@@ -5,6 +5,7 @@ import numpy as np
 from openpilot.cereal import log
 from opendbc.car.structs import car
 import openpilot.cereal.messaging as messaging
+from openpilot.common.features import Features
 from openpilot.common.realtime import DT_DMON
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
@@ -13,6 +14,7 @@ from openpilot.common.transformations.camera import DEVICE_CAMERAS
 
 AlertLevel = log.DriverMonitoringState.AlertLevel
 MonitoringPolicy = log.DriverMonitoringState.MonitoringPolicy
+IGNORE_DM = Features().has("ignore-dm")
 
 def to_percent(v):
   return int(min(max(v * 100., 0.), 100.))
@@ -425,6 +427,9 @@ class DriverMonitoring:
       # also will not be reaching 0 if DM is active when not engaged
       if not (lowspeed_exemption or always_on_exemption):
         self.awareness = max(self.awareness - self.step_change, -0.1)
+
+    if IGNORE_DM:
+      self.awareness = 1.
 
     if self.awareness <= 0.:
       # terminal alert: disengagement required
