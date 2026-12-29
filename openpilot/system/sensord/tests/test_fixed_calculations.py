@@ -1,7 +1,7 @@
 import math
 from types import SimpleNamespace
 
-from cereal import log
+from openpilot.cereal import log
 from openpilot.system.sensord.sensors.i2c_sensor import Sensor
 from openpilot.system.sensord.sensors.icm42670_accel import ICM42670_Accel
 from openpilot.system.sensord.sensors.icm42670_gyro import ICM42670_Gyro

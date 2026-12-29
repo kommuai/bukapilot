@@ -4,8 +4,8 @@
 import os
 import sys
 
-from cereal import log
-import cereal.messaging as messaging
+from openpilot.cereal import log
+import openpilot.cereal.messaging as messaging
 from openpilot.common.realtime import DT_CTRL, Ratekeeper, config_realtime_process
 from openpilot.selfdrive.pandad import can_capnp_to_list
 from openpilot.selfdrive.pandad.pandad_api_impl import can_list_to_can_capnp

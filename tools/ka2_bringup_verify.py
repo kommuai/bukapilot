@@ -40,7 +40,7 @@ def main() -> int:
         capnp_src = f.read()
     check("npuUsagePercent" in capnp_src, "log.capnp missing npuUsagePercent for hardwared")
 
-    from cereal import messaging, services
+    from openpilot.cereal import messaging, services
 
     for name in (
         "extrinsicsCalibration",

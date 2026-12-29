@@ -5,12 +5,12 @@ import threading
 import socket
 import sys
 import struct
+import numpy as np
 
-import cereal.messaging as messaging
-from common.realtime import Ratekeeper
-from common.numpy_fast import interp, clip
-from common.params import Params
-from tools.lib.kbhit import KBHit
+import openpilot.cereal.messaging as messaging
+from openpilot.common.realtime import Ratekeeper
+from openpilot.common.params import Params
+from openpilot.tools.lib.kbhit import KBHit
 
 
 class Joystick:
@@ -38,8 +38,8 @@ class Joystick:
     data, _ = s.recvfrom(4096)
     j_accel, j_steer, button_pressed = struct.unpack("BB?", data)
 
-    self.axes_values['ABS_RX'] = -interp(j_accel, [self.min_axis_value['ABS_RX'], self.max_axis_value['ABS_RX']], [-1., 1.])
-    self.axes_values['ABS_Y'] = interp(j_steer, [self.min_axis_value['ABS_Y'], self.max_axis_value['ABS_Y']], [-1., 1.])
+    self.axes_values['ABS_RX'] = -np.interp(j_accel, [self.min_axis_value['ABS_RX'], self.max_axis_value['ABS_RX']], [-1., 1.])
+    self.axes_values['ABS_Y'] = np.interp(j_steer, [self.min_axis_value['ABS_Y'], self.max_axis_value['ABS_Y']], [-1., 1.])
     self.axes_values = {key: value if abs(value) > 0.110 else 0 for key, value in self.axes_values.items()} # center can be noisy, deadzone of 10%
 
     if button_pressed:

@@ -17,9 +17,9 @@ from contextlib import nullcontext
 from pathlib import Path
 from tabulate import tabulate
 
-from cereal import car, log
-import cereal.messaging as messaging
-from cereal.services import SERVICE_LIST
+from openpilot.cereal import car, log
+import openpilot.cereal.messaging as messaging
+from openpilot.cereal.services import SERVICE_LIST
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.timeout import Timeout
 from openpilot.common.params import Params

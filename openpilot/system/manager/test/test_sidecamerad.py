@@ -9,8 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from cereal import messaging
-from cereal.services import SERVICE_LIST
+from openpilot.cereal import messaging
+from openpilot.cereal.services import SERVICE_LIST
 from msgq.visionipc import VisionStreamType
 from openpilot.common.params import Params
 from openpilot.system import sidecamerad

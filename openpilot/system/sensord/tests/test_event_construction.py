@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 
-from cereal import log
+from openpilot.cereal import log
 from openpilot.system.sensord.sensors.i2c_sensor import Sensor
 from openpilot.system.sensord.sensors.icm42670_temp import ICM42670_Temp
 from openpilot.system.sensord.sensors.lis2mdl_magn import LIS2MDL_Magn

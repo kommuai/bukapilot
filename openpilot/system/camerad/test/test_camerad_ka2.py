@@ -4,7 +4,7 @@ import time
 import numpy as np
 import pytest
 
-import cereal.messaging as messaging
+import openpilot.cereal.messaging as messaging
 from openpilot.common.hardware import KA2
 from openpilot.selfdrive.test.helpers import processes_context
 from openpilot.tools.lib.log_time_series import msgs_to_time_series
