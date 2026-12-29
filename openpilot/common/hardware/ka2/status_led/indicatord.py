@@ -265,6 +265,11 @@ class AlertLEDService:
             return ("BLUE", "solid", None)
 
         # Only prompt-severity alerts blink orange while active.
+        # The untested-branch startup warning remains visible in the UI, but
+        # does not drive the status LED orange.
+        if event_name == "startupmaster" and event_type == "permanent":
+            return ("BLUE", "solid", None)
+
         if alert_status == prompt_status:
             return ("ORANGE", "blink", "fast") if active else ("ORANGE", "solid", None)
 

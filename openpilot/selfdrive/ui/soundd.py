@@ -23,7 +23,6 @@ SAMPLE_BUFFER = 4096 # (approx 100ms)
 MAX_VOLUME = 1.0
 MIN_VOLUME = 0.1
 ALERT_RAMP_TIME = 4 # seconds to ramp critical alerts to max volume
-ALERT_MAX_TIME = 8 # seconds before critical alerts switch to the max sound
 SELFDRIVE_STATE_TIMEOUT = 5 # 5 seconds
 FILTER_DT = 1. / (micd.SAMPLE_RATE / micd.FFT_SAMPLES)
 
@@ -40,35 +39,34 @@ elif HARDWARE.get_device_type() == "ka2":
 
 AudibleAlert = log.SelfdriveState.AudibleAlert
 params = Params()
-# internal sound keys, not AudibleAlerts
-CRITICAL_MAX = -1
-DM_CRITICAL_MAX = -2
-
-
 sound_list: dict[int, tuple[str, int | None, float]] = {
   # AudibleAlert, file name, play count (none for infinite)
   AudibleAlert.engage: ("engage.wav", 1, MAX_VOLUME),
   AudibleAlert.disengage: ("disengage.wav", 1, MAX_VOLUME),
   AudibleAlert.refuse: ("refuse.wav", 1, MAX_VOLUME),
 
-  AudibleAlert.prompt: ("warning.wav", 1, MAX_VOLUME),
-  AudibleAlert.promptRepeat: ("warning.wav", None, MAX_VOLUME),
-  AudibleAlert.promptDistracted: ("dm_warning.wav", None, MAX_VOLUME),
+  AudibleAlert.prompt: ("prompt.wav", 1, MAX_VOLUME),
+  AudibleAlert.promptRepeat: ("prompt.wav", None, MAX_VOLUME),
+  AudibleAlert.promptDistracted: ("prompt_distracted.wav", None, MAX_VOLUME),
 
-  AudibleAlert.preAlert: ("pre_alert.wav", 1, MAX_VOLUME),
+  # preAlert has no separate legacy sound; use the legacy one-shot prompt.
+  AudibleAlert.preAlert: ("prompt.wav", 1, MAX_VOLUME),
 
-  AudibleAlert.warningSoft: ("critical.wav", None, MAX_VOLUME),
-  AudibleAlert.warningImmediateSystem: ("critical.wav", None, MAX_VOLUME),
-  AudibleAlert.warningImmediateUser: ("dm_critical.wav", None, MAX_VOLUME),
-  CRITICAL_MAX: ("critical_max.wav", None, MAX_VOLUME),
-  DM_CRITICAL_MAX: ("dm_critical_max.wav", None, MAX_VOLUME),
+  AudibleAlert.warningSoft: ("warning_soft.wav", None, MAX_VOLUME),
+  AudibleAlert.warningImmediateSystem: ("warning_immediate.wav", None, MAX_VOLUME),
+  AudibleAlert.warningImmediateUser: ("warning_immediate.wav", None, MAX_VOLUME),
 }
 
-# critical alerts ramp up in volume, then switch to their max sound
-critical_max_sounds = {
-  AudibleAlert.warningSoft: CRITICAL_MAX,
-  AudibleAlert.warningImmediateSystem: CRITICAL_MAX,
-  AudibleAlert.warningImmediateUser: DM_CRITICAL_MAX,
+if HARDWARE.get_device_type() == "tizi":
+  sound_list.update({
+    AudibleAlert.engage: ("engage_tizi.wav", 1, MAX_VOLUME),
+    AudibleAlert.disengage: ("disengage_tizi.wav", 1, MAX_VOLUME),
+  })
+
+critical_alerts = {
+  AudibleAlert.warningSoft,
+  AudibleAlert.warningImmediateSystem,
+  AudibleAlert.warningImmediateUser,
 }
 
 def check_selfdrive_timeout_alert(sm):
@@ -201,7 +199,7 @@ class Soundd:
     self.pending_stop = False
     alert_type_changed = new_alert == AudibleAlert.refuse and self.last_alert_type_name != alert_type_name
     if (self.current_alert != new_alert or alert_type_changed) and (new_alert != AudibleAlert.none or current_alert_played_once):
-      if new_alert in critical_max_sounds:
+      if new_alert in critical_alerts:
         self.ramp_start_volume = self.current_volume
         self.ramp_start_time = time.monotonic()
       self.current_alert = new_alert
@@ -256,14 +254,10 @@ class Soundd:
 
         self.get_audible_alert(sm, params.get_bool("QuietMode"))
 
-        if self.current_alert in critical_max_sounds:
+        if self.current_alert in critical_alerts:
           elapsed = time.monotonic() - self.ramp_start_time
           ramp_vol = float(np.interp(elapsed, [0, ALERT_RAMP_TIME], [self.ramp_start_volume, MAX_VOLUME]))
           self.current_volume = max(self.current_volume, ramp_vol)
-          max_sound = critical_max_sounds[self.current_alert]
-          if elapsed >= ALERT_MAX_TIME and self.current_sound != max_sound:
-            self.current_sound = max_sound
-            self.current_sound_frame = 0
 
         rk.keep_time()
 
