@@ -35,7 +35,7 @@ def register(show_spinner=False) -> str | None:
     set_offroad_alert("Offroad_UnregisteredHardware", False)
     return dongle_id
 
-  # Only DongleId is used for "already registered"; IMEI/HardwareSerial are written after first registration
+  # Only DongleId is used for "already registered"; HardwareSerial is written after first registration
   needs_registration = dongle_id is None or dongle_id == UNREGISTERED_DONGLE_ID
 
   if needs_registration:
@@ -57,7 +57,6 @@ def register(show_spinner=False) -> str | None:
       if time.monotonic() - start_time > 60 and show_spinner:
         spinner.update(f"registering device - serial: {serial}, IMEI: {imei}")
 
-    params.put("IMEI", imei)
     params.put("HardwareSerial", serial)
 
     backoff = 0
