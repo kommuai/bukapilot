@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <glob.h>
 #include <unistd.h>
 #include <linux/i2c.h>
 #include <linux/i2c-dev.h>
@@ -30,6 +31,30 @@ constexpr float kAeRawEmaAlpha = 0.2f;
 constexpr float kAeGreyDeadband = 0.04f;
 constexpr int kRoadCameraIndex = 1;
 constexpr float kRoadCameraTargetGreyBias = 0.06f;
+
+constexpr int kI2cBusByCam[] = {1, 3, 6};
+constexpr int kOx03c10Address = 0x36;
+
+std::string resolve_ox03c10_subdev(int bus) {
+  char pattern[96];
+  snprintf(pattern, sizeof(pattern), "/sys/bus/i2c/devices/%d-%04x/video4linux/v4l-subdev*", bus, kOx03c10Address);
+  glob_t matches{};
+  std::string device;
+  if (glob(pattern, 0, nullptr, &matches) == 0 && matches.gl_pathc == 1) {
+    const char *entry = matches.gl_pathv[0];
+    const std::string name_path = std::string(entry) + "/name";
+    FILE *name_file = fopen(name_path.c_str(), "r");
+    if (name_file) {
+      char name[128];
+      if (fgets(name, sizeof(name), name_file) && strstr(name, "ox03c10")) {
+        device = std::string("/dev/") + (strrchr(entry, '/') + 1);
+      }
+      fclose(name_file);
+    }
+  }
+  globfree(&matches);
+  return device;
+}
 
 int8_t ae_direction(int value) {
   return value > 0 ? 1 : value < 0 ? -1 : 0;
@@ -156,9 +181,15 @@ std::string Ka2CameraBackend::resolve_mainpath_dev(int camera_num) const {
 
 bool Ka2CameraBackend::open(CameraState *cam) {
   camera_ = cam;
-  char device[32];
-  snprintf(device, sizeof(device), "/dev/v4l-subdev%d", cam->camera_num * 5 + 2);
-  cam->ctrl_fd = ::open(device, O_RDWR);
+  if (cam->camera_num < 0 || cam->camera_num >= 3) return false;
+  i2c_bus_ = kI2cBusByCam[cam->camera_num];
+  i2c_addr_ = kOx03c10Address;
+  const std::string device = resolve_ox03c10_subdev(i2c_bus_);
+  if (device.empty()) {
+    LOGE("camera %d: OX03C10 subdevice not found at I2C %d-%04x", cam->camera_num, i2c_bus_, kOx03c10Address);
+    return false;
+  }
+  cam->ctrl_fd = ::open(device.c_str(), O_RDWR);
   if (cam->ctrl_fd < 0) return false;
 
   // Configure orientation before rkaiq reads the kernel's Bayer format.
@@ -170,10 +201,6 @@ bool Ka2CameraBackend::open(CameraState *cam) {
   }
 
   cam->ci = std::make_unique<OX03C10>();
-  static const int kI2cBusByCam[3] = {1, 3, 6};
-  i2c_bus_ = kI2cBusByCam[std::clamp(cam->camera_num, 0, 2)];
-  // KA2 places every OX03C10 at 0x36 on its own I2C bus.
-  i2c_addr_ = 0x36;
   // Keep the post-open write as well: STREAMON may reset sensor controls on
   // some kernel revisions, while rkaiq must see the orientation during init.
   apply_flips(cam);
