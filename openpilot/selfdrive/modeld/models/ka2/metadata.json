@@ -1,0 +1,68 @@
+{
+ "modelo": "driving_supercombo.onnx de openpilot 1.0",
+ "sha256_onnx": "962396e7909556af6a9c7bfb7ad6db01a8d2c8da0760379eb71efda004cb3548",
+ "model_checkpoint": "22843c35-4236-4971-bc3b-934fb0cddfc2/40960/b387361f-2abe-4fd3-b341-2f920dcd4aea/1",
+ "output_slices": {
+  "lane_lines": [
+   0,
+   528
+  ],
+  "lane_lines_prob": [
+   528,
+   536
+  ],
+  "road_edges": [
+   536,
+   800
+  ],
+  "meta": [
+   800,
+   855
+  ],
+  "desire_pred": [
+   855,
+   887
+  ],
+  "pose": [
+   887,
+   899
+  ],
+  "wide_from_device_euler": [
+   899,
+   905
+  ],
+  "road_transform": [
+   905,
+   917
+  ],
+  "plan": [
+   917,
+   1907
+  ],
+  "lead": [
+   1907,
+   2051
+  ],
+  "lead_prob": [
+   2051,
+   2054
+  ],
+  "desire_state": [
+   2054,
+   2062
+  ],
+  "action": [
+   2062,
+   2066
+  ],
+  "hidden_state": [
+   2066,
+   2578
+  ],
+  "pad": [
+   2578,
+   2580
+  ]
+ },
+ "output_size": 2580
+}
