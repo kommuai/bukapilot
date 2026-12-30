@@ -116,6 +116,10 @@ function launch {
   ln -sfn teleoprtc_repo/teleoprtc teleoprtc
   ln -sfn tinygrad_repo/tinygrad tinygrad
 
+  if [ -f /KA2 ]; then
+    python3 "$DIR/system/hardware/ka2/repair_boot_flag.py" || echo "KA2 boot flag repair did not complete" >&2
+  fi
+
   # hardware specific init
   if [ -f /AGNOS ] || [ -f /KA2 ]; then
     agnos_init || exit $?
