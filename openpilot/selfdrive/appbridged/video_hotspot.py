@@ -17,6 +17,7 @@ _hotspot_cache_joinable = False
 _HOTSPOT_CACHE_SEC = 0.25
 HOTSPOT_NETWORK_CONF = "/etc/systemd/network/80-wlan1.network"
 DNSMASQ_CONF = "/etc/dnsmasq.conf"
+HOTSPOT_STOP_RETRY_SEC = 5.0
 
 
 def _read_cpu_serial() -> str:
@@ -106,6 +107,25 @@ def _hotspot_iface_up() -> bool:
     return state in ("up", "unknown")
   except OSError:
     return False
+
+
+def _has_associated_station() -> bool:
+  if not _iface_exists("wlan1"):
+    return False
+  try:
+    result = subprocess.run(
+      ["iw", "dev", "wlan1", "station", "dump"],
+      text=True,
+      timeout=2,
+      stdout=subprocess.PIPE,
+      stderr=subprocess.DEVNULL,
+      check=False,
+    )
+  except (subprocess.SubprocessError, OSError):
+    return True
+  if result.returncode != 0:
+    return True
+  return bool(re.search(r"(?im)^Station [0-9a-f]{2}(?::[0-9a-f]{2}){5}(?:\s|$)", result.stdout))
 
 
 def _invalidate_hotspot_cache() -> None:
@@ -202,6 +222,12 @@ def _hotspot_worker() -> None:
       while not _hs["want"]:
         _hotspot_cond.wait()
       op, _hs["want"] = _hs["want"], None
+    if op == "stop" and _has_associated_station():
+      with _hotspot_cond:
+        if _hs["want"] is None:
+          _hs["want"] = "stop"
+        _hotspot_cond.wait(timeout=HOTSPOT_STOP_RETRY_SEC)
+      continue
     _apply_hotspot_start() if op == "start" else _apply_hotspot_stop()
 
 

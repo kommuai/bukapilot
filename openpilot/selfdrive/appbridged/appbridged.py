@@ -2566,7 +2566,8 @@ class AppBridge:
             if msg_id in self._latest_inflight_msg_ids:
               del self._latest_inflight_msg_ids[:self._latest_inflight_msg_ids.index(msg_id) + 1]
         case 'disableHotspot':
-          disable_hotspot()
+          if not self.video_handler.is_transfer_active():
+            disable_hotspot()
     except Exception as e:
       cloudlog.error(f"Apply BLE settings error msg_type={msg_type or 'unknown'}: {e}")
 

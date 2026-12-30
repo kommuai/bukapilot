@@ -49,7 +49,7 @@ from openpilot.selfdrive.appbridged.video_thumbnail_cache import (
   thumb_cache_path,
 )
 
-HOTSPOT_WARM_SEC = 45.0
+HOTSPOT_WARM_SEC = 45.0 * 5
 
 HOTSPOT_READY_RESEND_SEC = 2.0
 
@@ -307,6 +307,10 @@ class VideoProtocolHandler:
       return True
     except OSError:
       return False
+
+  def is_transfer_active(self) -> bool:
+    with self._lock:
+      return self._is_busy()
 
   def _is_busy(self) -> bool:
     return self._convert_job is not None or self._pending_download is not None or self._wifi_session is not None
