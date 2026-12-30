@@ -1,6 +1,8 @@
 import re
 from openpilot.common.hardware.hw import Paths
 
+FFMPEG_PATH = "/usr/bin/ffmpeg"
+
 CHANNEL_VIDEO = 0x03
 
 MEDIA_MOUNT = "/data/media"

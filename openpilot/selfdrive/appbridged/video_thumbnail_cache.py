@@ -4,6 +4,7 @@ from pathlib import Path
 
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.appbridged.video_constants import (
+  FFMPEG_PATH,
   FFMPEG_HEVC_INPUT_ARGS,
   FFMPEG_NO_SUBSTREAMS,
   THUMB_CACHE_DIR,
@@ -102,20 +103,19 @@ def _generate_thumb(hevc_path: str, cache_path: Path) -> bool:
     os.makedirs(cache_path.parent, exist_ok=True)
     tmp.unlink(missing_ok=True)
     cmd = [
-      "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+      FFMPEG_PATH, "-y", "-nostdin", "-loglevel", "error",
       "-probesize", "32768", "-analyzeduration", "0",
       *FFMPEG_HEVC_INPUT_ARGS, "-i", hevc_path,
       *FFMPEG_NO_SUBSTREAMS, "-threads", str(THUMB_FFMPEG_THREADS),
       "-vframes", "1", "-vf", "scale=160:-1:flags=fast_bilinear", "-q:v", "8",
       str(tmp),
     ]
-    proc = subprocess.run(
+    if (proc := subprocess.run(
       cmd, timeout=THUMB_FFMPEG_TIMEOUT_SEC,
       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-    )
-    if (rc := proc.returncode) != 0:
+    )).returncode != 0:
       cloudlog.warning(
-        f"thumbnail generation failed: {cmd} exit {rc}: "
+        f"thumbnail generation failed: {cmd} exit {proc.returncode}: "
         f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
       )
       return False

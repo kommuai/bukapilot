@@ -8,6 +8,7 @@ from pathlib import Path
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.appbridged.video_constants import (
   CACHE_ROOT,
+  FFMPEG_PATH,
   FFMPEG_HEVC_INPUT_ARGS,
   FFMPEG_H264_HW_ENCODE_ARGS,
   FFMPEG_NO_SUBSTREAMS,
@@ -104,10 +105,8 @@ class Mp4ConvertJob:
           return False
         self._proc = proc
       _, stderr = proc.communicate(timeout=MP4_CONVERT_TIMEOUT_SEC)
-      if proc.returncode != 0 and stderr:
-        err = stderr.decode("utf-8", errors="replace").strip()
-        if err:
-          cloudlog.warning(f"ffmpeg failed rc={proc.returncode}: {err[:500]}")
+      if proc.returncode != 0 and (err := stderr.decode("utf-8", errors="replace").strip()):
+        cloudlog.warning(f"ffmpeg failed rc={proc.returncode}: {err[:500]}")
       return proc.returncode == 0
     except subprocess.TimeoutExpired:
       if proc is not None:
@@ -132,7 +131,7 @@ class Mp4ConvertJob:
 
   def _h264_mp4_cmd(self, input_path: Path, output_path: Path) -> list[str]:
     return [
-      "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+      FFMPEG_PATH, "-y", "-nostdin", "-loglevel", "error",
       "-probesize", "32768", "-analyzeduration", "0", "-c:v", "hevc_rkmpp", "-i", str(input_path),
       *FFMPEG_NO_SUBSTREAMS, *FFMPEG_H264_HW_ENCODE_ARGS, "-movflags", "+faststart", str(output_path),
     ]
@@ -140,7 +139,7 @@ class Mp4ConvertJob:
   def _remux_hevc_wrap(self, wrap: Path) -> bool:
     wrap.unlink(missing_ok=True)
     cmd = [
-      "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+      FFMPEG_PATH, "-y", "-nostdin", "-loglevel", "error",
       "-probesize", "32768", "-analyzeduration", "0",
       *FFMPEG_HEVC_INPUT_ARGS, "-i", self.hevc_path,
       "-c", "copy", str(wrap),

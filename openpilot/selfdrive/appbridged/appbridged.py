@@ -28,7 +28,8 @@ from openpilot.selfdrive.appbridged.nav_route_transfer import NavRouteTransfer, 
 from openpilot.selfdrive.nav.navigationd_policy import nav_location_sources_match
 import json
 from openpilot.common.hardware import HARDWARE
-from opendbc.car.car_helpers import interface_names
+from opendbc.car.car_helpers import interface_names, resolve_forced_car
+from opendbc.car.structs import car
 from opendbc.car.values import PLATFORMS
 from openpilot.common.features import Features
 from openpilot.selfdrive.appbridged.ble_helper import BLEBridge, ChunkReceiver
@@ -121,8 +122,7 @@ def remote_message_is_allowed(message, dongle_id):
   msg_type = message.get("msgType")
   if not isinstance(msg_type, str):
     return False
-  device_list = message.get("deviceList", ())
-  if not isinstance(device_list, (list, tuple)):
+  if not isinstance(device_list := message.get("deviceList", ()), (list, tuple)):
     device_list = ()
   return bool(message.get("devMode")) or dongle_id in device_list
 
@@ -263,8 +263,7 @@ def change_branch_and_update(target_branch):
 def resample(data, target=None):
   """Resamples data by a fraction of its original length."""
   # original op list length 33, target 4 to 33 for upsampling in app
-  m = target or 8
-  if (t := type(data)) is list and (n := len(data)) > 1 and m > 1:
+  if (t := type(data)) is list and (n := len(data)) > 1 and (m := target or 8) > 1:
     return [data[0]] + [data[int(i*(n-1)/m)] for i in range(1, m)]
   if t is dict and all(k in data for k in 'xyz'):
     return {k: resample(data[k]) for k in 'xyz'}
@@ -326,10 +325,6 @@ def update_dict_from_sm(target_dict, sm_subset, keys):
   for k in keys:
     if k in c:
       target_dict[k] = c[k]
-    elif k == "experimentalMode":
-      deprecated = c.get("deprecated")
-      if isinstance(deprecated, dict) and k in deprecated:
-        target_dict[k] = deprecated[k]
 
 def update_visualisation_speed_fields(target_dict, car_state):
   def finite_float(value):
@@ -341,19 +336,16 @@ def update_visualisation_speed_fields(target_dict, car_state):
 
   # vEgoCluster and vEgo are both m/s. Match the HUD fallback if a car port
   # does not provide a cluster speed.
-  v_ego_cluster = finite_float(getattr(car_state, "vEgoCluster", None))
-  if v_ego_cluster is None or v_ego_cluster == 0.0:
+  if (v_ego_cluster := finite_float(getattr(car_state, "vEgoCluster", None))) is None or v_ego_cluster == 0.0:
     v_ego_cluster = finite_float(getattr(car_state, "vEgo", None))
   if v_ego_cluster is not None:
     target_dict["vEgoCluster"] = max(0.0, v_ego_cluster)
 
   # carState.vCruiseCluster is already in kph. Older messages may only have
   # cruiseState.speedCluster, which is m/s.
-  v_cruise_cluster = finite_float(getattr(car_state, "vCruiseCluster", None))
-  if v_cruise_cluster is None or v_cruise_cluster == 0.0:
+  if (v_cruise_cluster := finite_float(getattr(car_state, "vCruiseCluster", None))) is None or v_cruise_cluster == 0.0:
     cruise_state = getattr(car_state, "cruiseState", None)
-    speed_cluster = finite_float(getattr(cruise_state, "speedCluster", None))
-    if speed_cluster is not None:
+    if (speed_cluster := finite_float(getattr(cruise_state, "speedCluster", None))) is not None:
       v_cruise_cluster = speed_cluster * CV.MS_TO_KPH
   if v_cruise_cluster is not None:
     target_dict["vCruiseCluster"] = v_cruise_cluster
@@ -376,7 +368,7 @@ class AppBridge:
     self.ble = BLEBridge()
     self.sm = sm if sm else messaging.SubMaster([
       'modelV2', 'selfdriveState', 'radarState', 'extrinsicsCalibration',
-      'driverMonitoringState', 'carState', 'carControl', 'carOutput',
+      'driverMonitoringState', 'carState', 'carParams', 'carControl', 'carOutput',
       'controlsState', 'vehicleParameters', 'longitudinalPlan',
       'uploaderState', 'gpsLocation', 'navInstruction'
     ])
@@ -392,6 +384,12 @@ class AppBridge:
     self.last_nav_control_sync_time = 0.0
     self.last_nav_control_log_key = ''
     self.last_1hz_task_time = 0
+    self._alpha_longitudinal_car_name = None
+    self._alpha_longitudinal_selected_fingerprint = None
+    self._alpha_longitudinal_selected_available = None
+    self._alpha_longitudinal_detected_fingerprint = None
+    self._alpha_longitudinal_detected_available = None
+    self._refresh_alpha_longitudinal_car_selection()
     self.local_wlan_ip = None
     self.active_wlan_ssid = None
     self.wifi_connect_attempt_ssid = None
@@ -453,6 +451,28 @@ class AppBridge:
     threading.Thread(target=self._wlan_info_worker, daemon=True, name="appbridge-wlan-info").start()
     self._wlan_info_wake.set()
 
+  def _cached_alpha_longitudinal_available(self, fingerprint):
+    try:
+      if (cp_bytes := params.get('CarParamsPersistent')):
+        if (cp := messaging.log_from_bytes(cp_bytes, car.CarParams)).carFingerprint == fingerprint:
+          return bool(cp.alphaLongitudinalAvailable)
+    except Exception as e:
+      cloudlog.warning(f'cached CarParams unavailable for alpha longitudinal setting: {e}')
+    return (
+      self._alpha_longitudinal_detected_available
+      if self._alpha_longitudinal_detected_fingerprint == fingerprint else None
+    )
+
+  def _refresh_alpha_longitudinal_car_selection(self):
+    if (car_name := safe_get('CarName')) == self._alpha_longitudinal_car_name:
+      return
+    self._alpha_longitudinal_car_name = car_name
+    self._alpha_longitudinal_selected_fingerprint = resolve_forced_car(car_name) if car_name else None
+    self._alpha_longitudinal_selected_available = (
+      self._cached_alpha_longitudinal_available(fingerprint)
+      if (fingerprint := self._alpha_longitudinal_selected_fingerprint) else None
+    )
+
   def scan_wifi(self):
     if hasattr(self, "wifiScanProcess"): # Avoid starting a new scan until the previous one finishes
       cloudlog.info("Wi-Fi scan already in progress, skipping")
@@ -502,8 +522,9 @@ class AppBridge:
     if password:
       cmd += ['password', password]
     def run_nmcli():
-      result = subprocess.run(["sudo", "nmcli"] + cmd, text=True, capture_output=True)
-      if result.returncode != 0 and NO_NETWORK_REGEX.search(result.stderr):
+      if (result := subprocess.run(
+          ["sudo", "nmcli"] + cmd, text=True, capture_output=True
+      )).returncode != 0 and NO_NETWORK_REGEX.search(result.stderr):
         cloudlog.warning(f"Wi-Fi SSID {ssid} not found, clearing attempt.")
         self.wifi_connect_attempt_ssid = None
         self.wifi_connect_attempt_start_time = None
@@ -522,8 +543,7 @@ class AppBridge:
         if (result := subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=0.3)).returncode == 0:
           ips = {}
           for line in result.stdout.splitlines():
-            fields = line.split()
-            if len(fields) >= 4 and fields[2] == "inet":
+            if len(fields := line.split()) >= 4 and fields[2] == "inet":
               ips.setdefault(fields[1].split("@", 1)[0], fields[3].split("/", 1)[0])
           self.local_wlan_ip = ips.get("wlan0")
           self.hotspot_ip = ips.get("wlan1")
@@ -781,8 +801,8 @@ class AppBridge:
     data["d"] = DONGLE_ID
     data['eventHistory'] = sorted(self._event_history.values(), key=lambda event: event['lastSeenAt'], reverse=True)
     try:
-      update_dict_from_sm(data, sm["selfdriveState"], ["enabled", "state", "experimentalMode",
-                                                       "alertText1", "alertText2", "alertStatus",
+      update_dict_from_sm(data, sm["selfdriveState"], ["enabled", "state", "alertText1",
+                                                       "alertText2", "alertStatus",
                                                        "alertSize", "personality"])
       rd = sm["radarState"].to_dict()
       data["o"] = extract_lead(rd, "leadOne")
@@ -852,8 +872,7 @@ class AppBridge:
     data['videoDlValid'] = self._video_download_valid()
     data = quantize(data)
     try:
-      msg_id = self.ble.chunk_and_send(CHANNEL_VISUALISATION, msgpack.packb(data))
-      if msg_id is not None:
+      if (msg_id := self.ble.chunk_and_send(CHANNEL_VISUALISATION, msgpack.packb(data))) is not None:
         self._latest_inflight_msg_ids.append(msg_id)
         if len(self._latest_inflight_msg_ids) > MAX_IN_FLIGHT_FRAMES:
           del self._latest_inflight_msg_ids[:-MAX_IN_FLIGHT_FRAMES]
@@ -896,7 +915,7 @@ class AppBridge:
 
     bool_keys = {
       'OpenpilotEnabledToggle', 'QuietMode', 'IsAlcEnabled', 'IsLdwEnabled',
-      'SshEnabled', 'RecordFront', 'UpdateAvailable',
+      'SshEnabled', 'RecordFront', 'UpdateAvailable', 'AlphaLongitudinalEnabled',
       'UpdaterFetchAvailable'
     }
     string_keys = {
@@ -907,6 +926,10 @@ class AppBridge:
 
     for key in bool_keys:
       sett[key] = safe_get(key, True)
+    sett['alphaLongitudinalAvailable'] = (
+      self._alpha_longitudinal_selected_available if self._alpha_longitudinal_car_name
+      else self._alpha_longitudinal_detected_available
+    ) is not False
     for key in string_keys:
       sett[key] = safe_get(key, False)
     try:
@@ -2577,12 +2600,19 @@ class AppBridge:
     is_metric = params.get_bool('IsMetric')
     while True:
       (sm := self.sm).update(0)
+      if sm.updated.get('carParams') and sm.valid.get('carParams'):
+        cp = sm['carParams']
+        self._alpha_longitudinal_detected_fingerprint = cp.carFingerprint
+        self._alpha_longitudinal_detected_available = bool(cp.alphaLongitudinalAvailable)
+        if cp.carFingerprint == self._alpha_longitudinal_selected_fingerprint:
+          self._alpha_longitudinal_selected_available = self._alpha_longitudinal_detected_available
       self._update_event_history()
 
       # 1 Hz WiFi/hotspot task
       if (cur_time := monotonic()) - self.last_1hz_task_time >= 1:
         self.last_1hz_task_time = cur_time
         is_metric = params.get_bool('IsMetric')
+        self._refresh_alpha_longitudinal_car_selection()
         with nav_stop_list_lock():
           if expired := self._nav_route_select_transfer.expire(cur_time):
             context = self._nav_route_select_transfer_context or {}
