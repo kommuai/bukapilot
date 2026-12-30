@@ -171,11 +171,7 @@ class UIState:
       panda_states = self.sm["pandaStates"]
 
       if len(panda_states) > 0:
-        # Get panda type from first panda
         self.panda_type = panda_states[0].pandaType
-        # Check ignition status across all pandas
-        if self.panda_type != log.PandaState.PandaType.unknown:
-          self.ignition = any(state.ignitionLine or state.ignitionCan for state in panda_states)
     elif not self.sm.alive["pandaStates"]:
       self.panda_type = log.PandaState.PandaType.unknown
 
@@ -187,7 +183,8 @@ class UIState:
       self.light_sensor = -1
 
     # Update started state
-    self.started = self.sm["deviceState"].started and self.ignition
+    self.ignition = self.sm["deviceState"].started
+    self.started = self.ignition
 
     # Update body state
     if self.CP is not None and self.is_body != self.CP.notCar:

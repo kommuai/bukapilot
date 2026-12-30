@@ -11,6 +11,7 @@ from collections import OrderedDict, namedtuple
 
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
+from opendbc.car.forced_car import get_fixed_fingerprint
 from openpilot.cereal.services import SERVICE_LIST
 from openpilot.common.utils import strip_deprecated_keys
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -26,6 +27,7 @@ from openpilot.common.linux import LinuxSystemStats
 from openpilot.system.loggerd.config import get_available_percent
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.hardware.power_monitoring import PowerMonitoring
+from openpilot.system.hardware.ignition import IgnitionResolver
 from openpilot.system.hardware.fan_controller import FanController
 from openpilot.system.hardware.chestnut.monitoring import chestnut_state_thread
 from openpilot.system.hardware.chestnut.status import ChestnutStatus
@@ -226,7 +228,8 @@ def hw_state_thread(end_event, hw_queue):
 def hardware_thread(end_event, hw_queue) -> None:
   system_stats = LinuxSystemStats() if sys.platform == "linux" else None
   pm = messaging.PubMaster(['deviceState'])
-  sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "pandaStates", "chestnutState"], poll="pandaStates")
+  sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "pandaStates", "carParams", "chestnutState"], poll="pandaStates")
+  can_sock = messaging.sub_sock("can", conflate=False, timeout=0)
 
   count = 0
 
@@ -264,6 +267,8 @@ def hardware_thread(end_event, hw_queue) -> None:
   offroad_cycle_count = 0
 
   params = Params()
+  ignition_resolver = IgnitionResolver()
+  fixed_fingerprint_check = 0.0
   power_monitor = PowerMonitoring()
 
   uptime_offroad: float = params.get("UptimeOffroad", return_default=True)
@@ -280,8 +285,13 @@ def hardware_thread(end_event, hw_queue) -> None:
 
   while not end_event.is_set():
     sm.update(PANDA_STATES_TIMEOUT)
-
     pandaStates = sm['pandaStates']
+    if (now := time.monotonic()) >= fixed_fingerprint_check:
+      fixed_fingerprint_check = now + 1.0
+      ignition_resolver.set_fixed_fingerprint(get_fixed_fingerprint(params))
+    if sm.updated['carParams'] and sm.valid['carParams']:
+      ignition_resolver.observe_car_params(sm['carParams'])
+    ignition_resolver.observe_can(messaging.drain_sock(can_sock))
     peripheralState = sm['peripheralState']
 
     # handle requests to cycle system started state
@@ -292,15 +302,17 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     if sm.updated['pandaStates'] and len(pandaStates) > 0:
 
-      # Set ignition based on any panda connected
-      onroad_conditions["ignition"] = any(ps.ignitionLine or ps.ignitionCan for ps in pandaStates
-                                          if ps.pandaType != log.PandaState.PandaType.unknown)
+      onroad_conditions["ignition"] = ignition_resolver.ignition_onroad(pandaStates)
 
       pandaState = pandaStates[0]
 
-      in_car = pandaState.harnessStatus != log.PandaState.HarnessStatus.notConnected
+      connected = pandaState.harnessStatus != log.PandaState.HarnessStatus.notConnected
+      if in_car and not connected:
+        ignition_resolver.reset_auto_fingerprint()
+      in_car = connected
 
     elif (time.monotonic() - sm.recv_time['pandaStates']) > DISCONNECT_TIMEOUT:
+      ignition_resolver.reset_auto_fingerprint()
       if onroad_conditions["ignition"]:
         onroad_conditions["ignition"] = False
         cloudlog.error("panda timed out onroad")
