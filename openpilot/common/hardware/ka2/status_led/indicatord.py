@@ -17,6 +17,7 @@ from openpilot.common.hardware.ka2.status_led.status_led import set_led, set_rai
 from openpilot.cereal import log, messaging
 
 StateTuple = Tuple[str, str, Optional[str], str]  # (color, mode, rate, brightness)
+LOOP_INTERVAL_S = 1 / 40
 AGNOS_UPDATE_STATE_PREFIX = "download and install OS "
 
 class AlertLEDService:
@@ -102,8 +103,9 @@ class AlertLEDService:
                 ws_script=self.ws_script, fire_and_forget=True)
 
     def run_forever(self):
-        while not self._stop.is_set():
-            now = time.monotonic()
+        next_update = time.monotonic()
+        while not self._stop.wait(max(0.0, next_update - time.monotonic())):
+            next_update = time.monotonic() + LOOP_INTERVAL_S
             self._sm.update(self.base_poll_ms)
             now = time.monotonic()
 
