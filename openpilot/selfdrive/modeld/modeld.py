@@ -59,6 +59,39 @@ MIN_LAT_CONTROL_SPEED = 0.3
 BIG_MODEL_TIMEOUT = 60
 
 
+class RoadCameraPairer:
+  """Pair free-running 20 Hz road cameras using a fixed offset per acquisition."""
+
+  ACQUIRE_NS = 25_000_000
+  PAIR_TOLERANCE_NS = 8_000_000
+  MAX_MISSES = 3
+
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.offset_ns = None
+    self.misses = 0
+
+  def compare(self, main_sof: int, extra_sof: int) -> int:
+    """Return -1 to advance main, +1 to advance extra, or 0 for a pair."""
+    offset = main_sof - extra_sof
+    locked = self.offset_ns is not None
+    residual = offset - self.offset_ns if locked else offset
+    tolerance = self.PAIR_TOLERANCE_NS if locked else self.ACQUIRE_NS
+    if abs(residual) <= tolerance:
+      if not locked:
+        self.offset_ns = offset
+      self.misses = 0
+      return 0
+
+    if locked:
+      self.misses += 1
+      if self.misses >= self.MAX_MISSES:
+        self.reset()
+    return -1 if residual < 0 else 1
+
+
 def read_drive_path_offset(params: Params) -> float:
   raw = params.get("DrivePathOffset")
   try:
@@ -414,6 +447,8 @@ def main(demo=False):
   meta_main = FrameMeta()
   meta_extra = FrameMeta()
   out_of_sync_reported = False
+  road_pairer = RoadCameraPairer() if KA2 and use_extra_client else None
+  last_extra_frame_id = None
 
   if demo:
     CP = get_demo_car_params()
@@ -429,38 +464,57 @@ def main(demo=False):
   DH = DesireHelper()
 
   while True:
-    # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
-    while meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:
-      buf_main = vipc_client_main.recv()
-      meta_main = FrameMeta(vipc_client_main)
+    if road_pairer is not None:
       if buf_main is None:
-        break
-
-    if buf_main is None:
-      cloudlog.debug("vipc_client_main no frame")
-      continue
-
-    if use_extra_client:
-      # Keep receiving extra frames until frame id matches main camera
-      while True:
+        buf_main = vipc_client_main.recv()
+        meta_main = FrameMeta(vipc_client_main)
+      if buf_extra is None:
         buf_extra = vipc_client_extra.recv()
         meta_extra = FrameMeta(vipc_client_extra)
-        if buf_extra is None or meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:
+      if buf_main is None or buf_extra is None:
+        road_pairer.reset()
+        buf_main = buf_extra = None
+        continue
+      order = road_pairer.compare(meta_main.timestamp_sof, meta_extra.timestamp_sof)
+      if order < 0:
+        buf_main = None
+        continue
+      if order > 0:
+        buf_extra = None
+        continue
+    else:
+      # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
+      while meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:
+        buf_main = vipc_client_main.recv()
+        meta_main = FrameMeta(vipc_client_main)
+        if buf_main is None:
           break
 
-      if buf_extra is None:
-        cloudlog.debug("vipc_client_extra no frame")
+      if buf_main is None:
+        cloudlog.debug("vipc_client_main no frame")
         continue
 
-      if abs(meta_main.timestamp_sof - meta_extra.timestamp_sof) > 10000000 and not out_of_sync_reported:
-        cloudlog.error(f"frames out of sync! main: {meta_main.frame_id} ({meta_main.timestamp_sof / 1e9:.5f}),\
-                         extra: {meta_extra.frame_id} ({meta_extra.timestamp_sof / 1e9:.5f})")
-        out_of_sync_reported = True
+      if use_extra_client:
+        # Keep receiving extra frames until frame id matches main camera
+        while True:
+          buf_extra = vipc_client_extra.recv()
+          meta_extra = FrameMeta(vipc_client_extra)
+          if buf_extra is None or meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:
+            break
 
-    else:
-      # Use single camera
-      buf_extra = buf_main
-      meta_extra = meta_main
+        if buf_extra is None:
+          cloudlog.debug("vipc_client_extra no frame")
+          continue
+
+        if abs(meta_main.timestamp_sof - meta_extra.timestamp_sof) > 10000000 and not out_of_sync_reported:
+          cloudlog.error(f"frames out of sync! main: {meta_main.frame_id} ({meta_main.timestamp_sof / 1e9:.5f}),\
+                           extra: {meta_extra.frame_id} ({meta_extra.timestamp_sof / 1e9:.5f})")
+          out_of_sync_reported = True
+
+      else:
+        # Use single camera
+        buf_extra = buf_main
+        meta_extra = meta_main
 
     sm.update(0)
     desire = DH.desire
@@ -487,6 +541,10 @@ def main(demo=False):
 
     # tracked dropped frames
     vipc_dropped_frames = max(0, meta_main.frame_id - last_vipc_frame_id - 1)
+    if road_pairer is not None and last_extra_frame_id is not None:
+      extra_step = meta_extra.frame_id - last_extra_frame_id
+      main_step = meta_main.frame_id - last_vipc_frame_id
+      vipc_dropped_frames = max(vipc_dropped_frames, extra_step - 1, int(extra_step <= 0 or main_step <= 0))
     frames_dropped = frame_dropped_filter.update(min(vipc_dropped_frames, 10))
     if run_count < 10: # let frame drops warm up
       frame_dropped_filter.x = 0.
@@ -555,6 +613,9 @@ def main(demo=False):
       pm.send('drivingModelData', drivingdata_send)
       pm.send('cameraOdometry', posenet_send)
     last_vipc_frame_id = meta_main.frame_id
+    if road_pairer is not None:
+      last_extra_frame_id = meta_extra.frame_id
+      buf_main = buf_extra = None
 
 if __name__ == "__main__":
   try:
